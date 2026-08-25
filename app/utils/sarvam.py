@@ -353,7 +353,35 @@ def _parse_diarized(output_dir: str) -> Dict[str, Any]:
         data = json.load(f)
 
     lang = (data.get("language_code") or "unknown").split("-")[0] or "unknown"
-    entries = (data.get("diarized_transcript") or {}).get("entries") or []
+
+    # Contract check: the job succeeded (we already returned above if there was no
+    # output file at all), so the output JSON must contain at least one of the two
+    # keys we know how to read — `diarized_transcript` (2-speaker case) or the
+    # top-level `transcript` fallback (single-speaker/non-diarized case). If neither
+    # is present, Sarvam has changed the response shape under us; that must raise
+    # loudly instead of silently degrading to an empty result indistinguishable from
+    # a genuinely silent recording.
+    has_diarized_key = "diarized_transcript" in data
+    has_transcript_key = "transcript" in data
+    if not has_diarized_key and not has_transcript_key:
+        raise RuntimeError(
+            "Sarvam STT response shape not recognized: expected top-level key "
+            "'diarized_transcript' (with nested 'entries') or 'transcript', found "
+            f"neither. Got top-level keys: {sorted(data.keys())}"
+        )
+
+    diarized = data.get("diarized_transcript")
+    if has_diarized_key and not (isinstance(diarized, dict) and "entries" in diarized):
+        # The key exists but has been restructured (e.g. renamed to something other
+        # than "entries") — also an unrecognized shape, not a legitimately-empty one.
+        raise RuntimeError(
+            "Sarvam STT response shape not recognized: 'diarized_transcript' is "
+            f"present but has no 'entries' key. Got: {diarized!r}"
+        )
+
+    # A present `diarized_transcript` with an empty (or absent) `entries` list is the
+    # legitimate "diarization ran, nothing was said" case — not a schema break.
+    entries = (diarized.get("entries") or []) if has_diarized_key else []
     turns: List[Dict[str, Any]] = []
     role_mapping = ROLE_MAPPING_VERSION
 

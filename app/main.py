@@ -18,6 +18,7 @@ from app.api.calls import intel_router
 from app.api.dashboard import router as dashboard_router
 from app.api.follow_ups import router as follow_ups_router
 from app.api.team import router as team_router
+from app.api.telemetry import router as telemetry_router
 from app.config import settings
 from app.database import engine
 from app.models import Base
@@ -75,6 +76,7 @@ app.include_router(team_router)
 app.include_router(attendance_router)
 app.include_router(follow_ups_router)
 app.include_router(call_log_router)
+app.include_router(telemetry_router)
 
 
 @app.on_event("startup")

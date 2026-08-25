@@ -3,6 +3,7 @@ board and telecaller performance. Every query here filters to the caller's
 org_id; nothing is cross-tenant.
 """
 
+import asyncio
 import calendar
 import logging
 import uuid
@@ -266,9 +267,17 @@ def _notify_stage_change(
 async def update_lead_stage(
     lead_id: str,
     body: Dict[str, Any],
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("founder", "admin")),
     db: Session = Depends(get_db),
 ):
+    """Founder/admin only. This route is web-only: the Flutter app addresses
+    leads by contact_key and calls update_lead_stage_by_contact below (see
+    api_endpoints.dart), so gating by role here costs mobile nothing. On a bare
+    get_current_user it was the widest hole in the pipeline — any telecaller
+    token could move ANY lead in the org, including someone else's, to
+    "Closed Won" with an arbitrary deal_value, and that value feeds the revenue
+    dashboard and goal tracker directly. Its sibling PATCH /leads/{id}/details
+    was already gated this way for the same reason."""
     lead = db.query(Lead).filter(Lead.id == lead_id, Lead.org_id == current_user.org_id).first()
     if lead is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -289,7 +298,12 @@ async def update_lead_stage(
         and lead.assigned_to != current_user.id
         and lead.pipeline_stage != previous_stage
     ):
-        send_push_to_user(
+        # messaging.send() is a blocking HTTPS round-trip to Google — called
+        # straight from this async handler it parks the whole event loop for
+        # every other request in flight. Offloaded like the LLM calls in
+        # calls.py.
+        await asyncio.to_thread(
+            send_push_to_user,
             db, lead.assigned_to,
             title="Lead stage updated",
             body=f"{lead.name or lead.contact_key} moved to {lead.pipeline_stage}",
@@ -1487,7 +1501,14 @@ async def get_leads_wastage(
 ):
     cfg = _alert_config(db, current_user.org_id)
     wasted = _wasted_leads(db, current_user.org_id, cfg["wastage_days"])
-    return {"leads": wasted, "total_wasted": len(wasted)}
+    # threshold_days mirrors what /api/leads/zombie already returns. Without it
+    # the web app had no way to name or highlight against the org's configured
+    # wastage_days, and was hardcoding its own unrelated cutoff.
+    return {
+        "leads": wasted,
+        "total_wasted": len(wasted),
+        "threshold_days": cfg["wastage_days"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1747,7 +1768,9 @@ async def update_lead_details(
     db.commit()
     db.refresh(lead)
     if requested_assigned_to and requested_assigned_to != previous_assigned_to:
-        send_push_to_user(
+        # Blocking Firebase round-trip — off the event loop (see update_lead_stage).
+        await asyncio.to_thread(
+            send_push_to_user,
             db, requested_assigned_to,
             title="New lead assigned",
             body=f"{lead.name or lead.contact_key} has been assigned to you",

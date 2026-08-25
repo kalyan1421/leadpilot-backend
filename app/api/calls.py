@@ -9,10 +9,11 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse
-from fastapi import APIRouter, Depends, HTTPException, Response, status, UploadFile, File, Form, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File, Form, BackgroundTasks
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.ratelimit import limiter
 from app.models import AudioCall
 from app.schemas import AudioCallResponse, AudioCallUpdate, LeadAnalysisUpdate
 from app.utils.s3 import s3_manager
@@ -745,7 +746,14 @@ async def update_lead_analysis(
 
 
 @router.post("/{call_id}/lead-analysis", status_code=status.HTTP_200_OK)
+# Re-runs the full scoring pass (6 dimensions) over a whole transcript — one of
+# the most expensive single LLM calls in the product, and it's a manual "re-run
+# analysis" button, not something a healthy client loops. 20/hour leaves plenty
+# of room to retry a handful of failed calls while capping what one token can
+# burn if it's scripted.
+@limiter.limit("20/hour")
 async def run_lead_analysis(
+    request: Request,
     call_id: str,
     db: Session = Depends(get_db),
     current_user=Depends(_get_current_user),
@@ -1054,7 +1062,14 @@ async def get_call_score(
 
 
 @router.post("/{call_id}/chat", status_code=status.HTTP_200_OK)
+# Every question here is a billed LLM completion with the full transcript as
+# context, and unlike the other endpoints it's free-form — the natural attack is
+# to loop it. 30/hour is well above what reading through a call actually takes
+# (a person asks a few questions, not one every two minutes) while making a
+# scripted drain useless.
+@limiter.limit("30/hour")
 async def chat_with_call(
+    request: Request,
     call_id: str,
     payload: Dict[str, Any],
     db: Session = Depends(get_db),
@@ -1373,7 +1388,12 @@ async def _rebuild_and_persist_bubble(contact_key: str, org_id: Optional[str], d
 
 
 @router.post("/{call_id}/memory/rebuild", status_code=status.HTTP_200_OK)
+# Rebuilding a bubble re-summarises every call for that contact, so its cost
+# scales with contact history — the priciest per-request LLM job here for a
+# long-running lead. Same manual-button usage as lead-analysis, same 20/hour.
+@limiter.limit("20/hour")
 async def rebuild_memory_bubble_for_call(
+    request: Request,
     call_id: str,
     db: Session = Depends(get_db),
     current_user=Depends(_get_current_user),
@@ -1654,7 +1674,13 @@ async def get_processing_status(
 
 
 @router.get("/{call_id}/transcript/translate", status_code=status.HTTP_200_OK)
+# Cheaper per call than the analysis endpoints (translation, not reasoning) but
+# billed all the same, and it's wired to a UI toggle that isn't cached — a user
+# flipping "View English" on and off re-bills each time. 60/hour absorbs normal
+# toggling across a review session without leaving the loop open.
+@limiter.limit("60/hour")
 async def get_translated_transcript(
+    request: Request,
     call_id: str,
     target: str = "en",
     db: Session = Depends(get_db),
@@ -1848,7 +1874,12 @@ async def create_lead(
             detail="Could not save lead due to a data integrity error. Your account may be out of sync with the database — log out and back in, and if it persists the org/user records need reseeding.",
         )
     if assigned_to and assigned_to != current_user.id:
-        send_push_to_user(
+        # messaging.send() is a blocking HTTPS round-trip to Google — called
+        # straight from this async handler it parks the whole event loop for
+        # every other request in flight. Same to_thread offload the LLM calls
+        # in this file already use.
+        await asyncio.to_thread(
+            send_push_to_user,
             db, assigned_to,
             title="New lead assigned",
             body=f"{name} has been assigned to you",
@@ -2321,7 +2352,15 @@ def _parse_call_date(raw: Optional[str]) -> Optional[datetime]:
 
 
 @router.post("/upload", status_code=status.HTTP_202_ACCEPTED)
+# Deliberately the most generous limit here even though it triggers the single
+# biggest cost line (Sarvam STT, ~Rs.45/hr of audio): this is the app's core
+# loop, and a telecaller genuinely uploads one recording per call all day. The
+# limiter keys on client IP, so a whole office behind one NAT shares this
+# bucket — 200/hour has to cover the whole floor's shift, not one handset.
+# It still stops an unattended script from feeding the transcriber non-stop.
+@limiter.limit("200/hour")
 async def upload_recording(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     name: Optional[str] = Form(None),

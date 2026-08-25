@@ -4,16 +4,29 @@ Lives in its own module (not main.py) so route modules like app/api/auth.py can
 apply `@limiter.limit(...)` without importing main.py, which would be a circular
 import (main.py imports the routers).
 
-Storage is in-memory: fine as a brute-force speed-bump on a single instance, and
-it resets on restart. If the backend is ever scaled to multiple instances, point
-`Limiter(storage_uri=...)` at Redis so the limit is shared across them.
+Storage defaults to in-memory, which is only a speed-bump: the counters live in
+one worker's process, so N workers give an attacker N times the limit, and Render
+spins an idle instance down — a brute-forcer just waits out the cold start and
+gets a fresh counter. RATELIMIT_STORAGE_URI points the same limiter at a shared
+backend (e.g. redis://...) so the limit is real and survives restarts, without a
+code change when Redis is provisioned.
 """
+
+import os
+from typing import Any, Dict
 
 from fastapi import Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
 from app.config import settings
+
+# Read straight from the environment rather than app.config.Settings: this has
+# to be resolved at import time to build the Limiter, and it's infrastructure
+# wiring (like the storage URI itself), not an application setting any request
+# handler reads. Unset/blank -> slowapi's in-memory default, which keeps local
+# dev and the test suite working with no Redis running.
+RATELIMIT_STORAGE_URI = (os.environ.get("RATELIMIT_STORAGE_URI") or "").strip()
 
 
 def _client_ip(request: Request) -> str:
@@ -34,4 +47,8 @@ def _client_ip(request: Request) -> str:
     return get_remote_address(request)
 
 
-limiter = Limiter(key_func=_client_ip)
+_limiter_kwargs: Dict[str, Any] = {"key_func": _client_ip}
+if RATELIMIT_STORAGE_URI:
+    _limiter_kwargs["storage_uri"] = RATELIMIT_STORAGE_URI
+
+limiter = Limiter(**_limiter_kwargs)

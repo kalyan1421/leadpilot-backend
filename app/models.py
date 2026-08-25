@@ -464,3 +464,35 @@ class Notification(Base):
     def __repr__(self):
         return f"<Notification(type='{self.type}', title='{self.title}')>"
 
+
+class CaptureTelemetry(Base):
+    """One row per on-device call-recording capture attempt (found /
+    not-found / permission-denied / etc.), tagged with the device that made
+    it — so failure rate can be broken down by manufacturer/model.
+
+    On-device capture (see call_recording_service.dart) scans the phone's own
+    dialer folder for a recording; there is no cloud-telephony fallback yet,
+    and the team previously had zero production data on how often that scan
+    fails or on which OEMs, which blocks prioritizing a cloud-telephony fix.
+    This table is that missing signal — deliberately minimal (no PII beyond
+    coarse device identifiers already surfaced by the OS, no call content).
+    """
+
+    __tablename__ = "capture_telemetry"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    # Nullable: a capture attempt could in principle be reported before full
+    # session state is available; the org is what matters for aggregation.
+    telecaller_id = Column(String(255), ForeignKey("users.id"), nullable=True, index=True)
+    # "found" | "not_found" | "permission_denied" | "permission_blocked" |
+    # "unsupported" | "error" — mirrors CaptureStatus in call_capture.dart.
+    outcome = Column(String(30), nullable=False, index=True)
+    device_manufacturer = Column(String(100), nullable=True, index=True)
+    device_model = Column(String(150), nullable=True)
+    os_version = Column(String(50), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+
+    def __repr__(self):
+        return f"<CaptureTelemetry(outcome='{self.outcome}', device='{self.device_manufacturer} {self.device_model}')>"
+

@@ -7,6 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import app.database as app_database
 from app.database import Base, get_db
 from app.main import app
 from app.ratelimit import limiter
@@ -28,7 +29,7 @@ def _disable_rate_limiter():
 
 
 @pytest.fixture()
-def db_session():
+def db_session(monkeypatch):
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -36,6 +37,17 @@ def db_session():
     )
     Base.metadata.create_all(engine)
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    # Request-scoped DB access goes through get_db() (overridden below in `client`),
+    # but some code — the calls/upload background pipeline
+    # (_process_uploaded_recording) and startup crash-recovery (recover_stuck_jobs)
+    # — opens its OWN session via `from app.database import SessionLocal` instead,
+    # bypassing that override entirely. Left unpatched, exercising that code in a
+    # test would silently reach past this isolated in-memory DB into the real
+    # configured Postgres. Patch the module-level factory too, bound to the SAME
+    # engine as `session` below, so such code lands in this same in-memory DB.
+    monkeypatch.setattr(app_database, "SessionLocal", TestingSessionLocal)
+
     session = TestingSessionLocal()
     try:
         yield session

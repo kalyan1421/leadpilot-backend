@@ -5,6 +5,7 @@ user directly with a generated temp password returned once in the response; the
 founder shares it manually. Real email invites are a flagged follow-up, not built here.
 """
 
+import asyncio
 import logging
 import secrets
 import string
@@ -99,6 +100,16 @@ def _member_metrics_batch(db: Session, user_ids: List[str]) -> Dict[str, Dict[st
             "last_active": last_active_by_user.get(uid),
         }
     return result
+
+
+def _active_founder_count(db: Session, org_id: str) -> int:
+    """How many active founders this org has right now. Used to refuse the last
+    one being demoted or deactivated — see update_member."""
+    return (
+        db.query(User)
+        .filter(User.org_id == org_id, User.role == "founder", User.is_active.is_(True))
+        .count()
+    )
 
 
 def _to_member_response(user: User, metrics: Dict[str, object]) -> TeamMemberResponse:
@@ -203,6 +214,35 @@ async def update_member(
     if user.role == "founder" and current_user.role != "founder" and (body.role is not None or body.is_active is not None):
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only a founder can modify a founder's account")
 
+    # Both guards below have to run BEFORE anything is assigned to `user`,
+    # because the checks compare the requested change against the stored role.
+    #
+    # Self-demotion was an unrecoverable lockout: a founder could PATCH their
+    # own role to "telecaller", which commits and immediately 403s them out of
+    # every founder endpoint — including this one, so there is no way back
+    # from inside the product. Changing your own role is never a thing the UI
+    # needs, so refuse it outright rather than trying to police which target
+    # roles are safe.
+    if user.id == current_user.id and body.role is not None and body.role != user.role:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="You can't change your own role — ask another founder to do it.",
+        )
+
+    # Same lockout one step removed: demoting or deactivating the org's only
+    # founder leaves nobody who can invite, promote, or manage the team. One
+    # rule covers both paths — if this user counts as an active founder today
+    # and wouldn't after the update, they must not be the last one.
+    final_role = body.role if body.role is not None else user.role
+    final_active = body.is_active if body.is_active is not None else user.is_active
+    is_active_founder_now = user.role == "founder" and user.is_active
+    stays_active_founder = final_role == "founder" and final_active
+    if is_active_founder_now and not stays_active_founder and _active_founder_count(db, current_user.org_id) <= 1:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="This is the only founder account. Promote someone else to founder first.",
+        )
+
     if body.role is not None:
         if body.role not in VALID_ROLES:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"role must be one of {sorted(VALID_ROLES)}")
@@ -219,7 +259,12 @@ async def update_member(
     db.commit()
     db.refresh(user)
     if deactivated:
-        send_push_to_user(
+        # messaging.send() is a blocking HTTPS round-trip to Google — called
+        # straight from this async handler it parks the whole event loop for
+        # every other request in flight. Offloaded like the LLM calls in
+        # calls.py.
+        await asyncio.to_thread(
+            send_push_to_user,
             db, user.id,
             title="Account deactivated",
             body="Your account has been deactivated by your founder",
@@ -257,7 +302,9 @@ async def reset_member_password(
     # The new password itself never goes in the push payload — FCM isn't a
     # secure channel for it, and the founder already shares it out of band
     # (same as invite_member). This just tells the telecaller to expect it.
-    send_push_to_user(
+    # Blocking Firebase round-trip — off the event loop (see update_member).
+    await asyncio.to_thread(
+        send_push_to_user,
         db, user.id,
         title="Password reset",
         body="Your founder reset your password — ask them for the new one",
@@ -300,7 +347,11 @@ async def send_member_notification(
     if not title or not message:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Title and message are required")
 
-    sent = send_push_to_user(
+    # Blocking Firebase round-trip — off the event loop (see update_member).
+    # This one is the worst offender: the founder waits on the result, so the
+    # loop would be stalled for the full send latency, not just fire-and-forget.
+    sent = await asyncio.to_thread(
+        send_push_to_user,
         db,
         user.id,
         title=title,
