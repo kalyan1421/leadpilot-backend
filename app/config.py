@@ -28,11 +28,16 @@ class Settings(BaseSettings):
     # Comma-separated keys; rotated automatically on credit exhaustion / rate limits.
     sarvam_api_keys: Optional[str] = None
     sarvam_base_url: str = "https://api.sarvam.ai"
-    sarvam_chat_model: str = "sarvam-105b"       # sarvam-105b (best Sarvam reasoner) | sarvam-30b (cheap worker)
+    sarvam_chat_model: str = "sarvam-105b"       # sarvam-105b (sarvam-30b is DEPRECATED upstream — 400s)
     sarvam_stt_model: str = "saaras:v3"          # batch STT + diarization
     sarvam_stt_mode: str = "transcribe"          # 'transcribe' (original lang) | 'translate' (→ English)
     sarvam_translate_model: str = "mayura:v1"
     sarvam_output_language: str = "English"      # language for analysis text (notes/summaries/key_points/memory)
+    # HTTP read timeout for Sarvam chat calls. sarvam-105b is a REASONING model: a
+    # structured brief with full org context + contact memory takes ~60-90s wall-clock,
+    # which trips the SDK's short default timeout. Only background work makes calls
+    # this long — request paths must not block on them.
+    sarvam_http_timeout: float = 300.0
 
     # Reasoning provider — which LLM does post-call ANALYSIS (scoring / sentiment / digests).
     # STT + diarization ALWAYS stay on Sarvam (Saaras v3); this only swaps the reasoning brain.

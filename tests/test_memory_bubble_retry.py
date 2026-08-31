@@ -76,3 +76,32 @@ def test_a_falsy_but_non_exception_response_also_returns_none():
          patch.object(memory_bubble.time, "sleep"):
         result = builder.build("priya", _calls(1))
     assert result is None
+
+
+def test_truncation_escalates_the_budget_instead_of_repeating_the_request(monkeypatch):
+    """Measured 2026-08-31 against six real analysed calls: the old flat
+    max_tokens=2000 truncated on all three attempts (finish_reason=length,
+    completion_tokens=2000), so build() returned None — and since every caller
+    guards on `if not bubble`, the contact's memory silently never updated. A
+    retry at the same budget cannot help; each one must ask for more room."""
+    from app.utils.sarvam import SarvamTruncatedError
+
+    budgets = []
+
+    def truncates_once(*args, **kwargs):
+        budgets.append(kwargs["max_tokens"])
+        if len(budgets) < 2:
+            raise SarvamTruncatedError("truncated", max_tokens=kwargs["max_tokens"],
+                                       completion_tokens=kwargs["max_tokens"])
+        return {"headline": "Warm prospect", "facts": []}
+
+    monkeypatch.setattr(memory_bubble, "sarvam_extract", truncates_once)
+    monkeypatch.setattr(memory_bubble.time, "sleep", lambda *_: None)
+
+    out = memory_bubble.MemoryBubbleBuilder().build("priya", _calls(2))
+
+    assert out is not None and out["headline"] == "Warm prospect"
+    assert budgets == [
+        memory_bubble._BASE_MAX_TOKENS,
+        memory_bubble._BASE_MAX_TOKENS * memory_bubble._TOKEN_ESCALATION,
+    ]

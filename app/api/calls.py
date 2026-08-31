@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import asyncio
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -18,6 +19,7 @@ from app.models import AudioCall
 from app.schemas import AudioCallResponse, AudioCallUpdate, LeadAnalysisUpdate
 from app.utils.s3 import s3_manager
 from app.utils.push_notifications import send_push_to_user
+from app.utils.lead_ids import lead_display_id
 from app.config import settings
 from app.api.auth import get_current_user as _get_current_user
 
@@ -114,7 +116,154 @@ def _pending_follow_up_note(db: Session, org_id: Optional[str], lead_row) -> Opt
     return row.note if row and row.note else None
 
 
+# Contacts whose brief is being generated right now, as (org_id, contact_key).
+# The Pre-Call screen re-fetches lead detail on every open/pull-to-refresh, and a
+# generation takes ~60-90s — without this guard each of those fetches would start
+# its own duplicate (paid) LLM job for the same contact. Best-effort/in-process:
+# it dedupes the realistic case (one telecaller reopening a screen), not a
+# multi-worker race, which the cache check below still collapses harmlessly.
+_brief_jobs_lock = threading.Lock()
+_brief_jobs_inflight: set = set()
+# Contacts whose last generation FAILED, mapped to the monotonic time after which
+# it may be retried. A brief that fails usually fails for a standing reason (LLM
+# credits gone, provider outage) and the Pre-Call screen is opened repeatedly —
+# without a cooldown, every open starts another doomed 60-90s job.
+_brief_jobs_cooldown: Dict[Any, float] = {}
+_BRIEF_FAILURE_COOLDOWN_SECONDS = 600.0
+
+
+def _cached_precall_brief(bubble_row) -> Dict[str, Any]:
+    """The brief currently stored on the bubble (may be None / stale)."""
+    if not bubble_row:
+        return {"brief": None, "generated_at": None}
+    return {
+        "brief": bubble_row.pre_call_brief,
+        "generated_at": (
+            bubble_row.pre_call_brief_generated_at.isoformat()
+            if bubble_row.pre_call_brief_generated_at else None
+        ),
+    }
+
+
+def _precall_brief_is_fresh(bubble_row) -> bool:
+    """Stale = a call has landed for this contact since the brief was last
+    generated (pre_call_brief_total_calls != total_calls) — compared by count
+    rather than timestamp so the same commit that writes the brief can't race
+    itself via updated_at's onupdate."""
+    return bool(
+        bubble_row
+        and bubble_row.pre_call_brief
+        and bubble_row.pre_call_brief_total_calls == bubble_row.total_calls
+    )
+
+
+def _schedule_precall_brief(
+    org_id: Optional[str],
+    contact_key: str,
+    display_name: str,
+    intent_bucket: Optional[str],
+    force: bool = False,
+) -> bool:
+    """Generate the brief on a daemon thread; True if this call started a job.
+
+    Generation is a single sarvam-105b reasoning call that runs ~60-90s. The
+    mobile client times requests out at 20s, so this must NEVER happen inline in
+    lead detail — the screen would fail to load instead of just missing its
+    script. Same shape as the upload orchestrator: own DB session, own thread.
+    """
+    import time as _time
+
+    job_key = (org_id, contact_key)
+    with _brief_jobs_lock:
+        if job_key in _brief_jobs_inflight:
+            return False
+        if force:
+            # Explicit user-triggered rebuild — clear any failure cooldown.
+            _brief_jobs_cooldown.pop(job_key, None)
+        retry_after = _brief_jobs_cooldown.get(job_key)
+        if retry_after and _time.monotonic() < retry_after:
+            return False
+        _brief_jobs_inflight.add(job_key)
+    threading.Thread(
+        target=_precall_brief_job,
+        args=(org_id, contact_key, display_name, intent_bucket),
+        daemon=True,
+    ).start()
+    return True
+
+
+def _precall_brief_job(
+    org_id: Optional[str],
+    contact_key: str,
+    display_name: str,
+    intent_bucket: Optional[str],
+) -> None:
+    from app.database import SessionLocal
+    from app.models import Lead, MemoryBubble
+
+    db = SessionLocal()
+    failed = False
+    try:
+        bubble_row = (
+            db.query(MemoryBubble)
+            .filter(MemoryBubble.contact_key == contact_key, MemoryBubble.org_id == org_id)
+            .first()
+        )
+        if _precall_brief_is_fresh(bubble_row):
+            return  # another worker/thread already produced it
+        lead_row = (
+            db.query(Lead)
+            .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
+            .first()
+        )
+        result = _build_precall_brief(db, org_id, contact_key, bubble_row, lead_row,
+                                      display_name, intent_bucket)
+        failed = result.get("status") != "ready"
+    except Exception as e:  # a failed brief must never take down the thread pool
+        logger.error(f"Pre-call brief job failed for {contact_key}: {e}", exc_info=True)
+        db.rollback()
+        failed = True
+    finally:
+        db.close()
+        import time as _time
+        with _brief_jobs_lock:
+            _brief_jobs_inflight.discard((org_id, contact_key))
+            if failed:
+                _brief_jobs_cooldown[(org_id, contact_key)] = (
+                    _time.monotonic() + _BRIEF_FAILURE_COOLDOWN_SECONDS
+                )
+            else:
+                _brief_jobs_cooldown.pop((org_id, contact_key), None)
+
+
 def _get_or_build_precall_brief(
+    db: Session,
+    org_id: Optional[str],
+    contact_key: str,
+    bubble_row,
+    lead_row,
+    display_name: str,
+    intent_bucket: Optional[str],
+    force: bool = False,
+) -> Dict[str, Any]:
+    """
+    Returns {"brief": ..., "generated_at": iso-str-or-None, "status": ...} for a
+    request path, WITHOUT blocking on generation.
+
+    On a cache hit (see _precall_brief_is_fresh) the stored brief is returned as
+    "ready". Otherwise generation is handed to a background thread and the
+    previous brief (or None, on a first open) comes back as "generating" — the
+    client re-fetches and gets the fresh one. The mobile app already renders a
+    memory-derived fallback script when the brief is missing.
+    """
+    if _precall_brief_is_fresh(bubble_row):
+        return {**_cached_precall_brief(bubble_row), "status": "ready"}
+
+    _schedule_precall_brief(org_id, contact_key, display_name, intent_bucket, force=force)
+    return {**_cached_precall_brief(bubble_row), "status": "generating"}
+
+
+def _build_precall_brief(
     db: Session,
     org_id: Optional[str],
     contact_key: str,
@@ -124,35 +273,19 @@ def _get_or_build_precall_brief(
     intent_bucket: Optional[str],
 ) -> Dict[str, Any]:
     """
-    Returns {"brief": ..., "generated_at": iso-str-or-None}, regenerating (and
-    persisting) the brief when missing or stale. Stale = a call has landed for
-    this contact since the brief was last generated
-    (pre_call_brief_total_calls != total_calls) — compared by count rather
-    than timestamp so the same commit that writes the brief can't race itself
-    via updated_at's onupdate.
+    Generate the brief and persist it on the contact's memory bubble. SLOW
+    (one reasoning-model call) — background callers only.
 
     Bootstraps a total_calls=0 MemoryBubble row when the lead has no bubble
     yet (brand-new lead, no calls) so a first-call brief still has somewhere
     to live and gets cached rather than regenerated on every screen open.
-    Returns the (possibly new) bubble_row is NOT propagated back to the
-    caller — callers that need it should re-query, this function owns its
-    own commit.
+    The (possibly new) bubble_row is NOT propagated back to the caller —
+    callers that need it should re-query, this function owns its own commit.
     """
     from app.models import MemoryBubble
     from app.utils.precall_brief import generate_precall_brief
 
     current_total = bubble_row.total_calls if bubble_row else 0
-    if (
-        bubble_row
-        and bubble_row.pre_call_brief
-        and bubble_row.pre_call_brief_total_calls == current_total
-    ):
-        generated_at = (
-            bubble_row.pre_call_brief_generated_at.isoformat()
-            if bubble_row.pre_call_brief_generated_at else None
-        )
-        return {"brief": bubble_row.pre_call_brief, "generated_at": generated_at}
-
     org_context = _org_context(db, org_id)
     memory = _serialize_bubble(bubble_row) if bubble_row else None
     follow_up_note = _pending_follow_up_note(db, org_id, lead_row)
@@ -165,11 +298,7 @@ def _get_or_build_precall_brief(
         follow_up_note=follow_up_note,
     )
     if not brief:
-        generated_at = (
-            bubble_row.pre_call_brief_generated_at.isoformat()
-            if bubble_row and bubble_row.pre_call_brief_generated_at else None
-        )
-        return {"brief": bubble_row.pre_call_brief if bubble_row else None, "generated_at": generated_at}
+        return {**_cached_precall_brief(bubble_row), "status": "failed"}
 
     if not bubble_row:
         import uuid as _uuid
@@ -183,7 +312,7 @@ def _get_or_build_precall_brief(
     bubble_row.pre_call_brief_generated_at = now
     bubble_row.pre_call_brief_total_calls = current_total
     db.commit()
-    return {"brief": brief, "generated_at": now.isoformat()}
+    return {"brief": brief, "generated_at": now.isoformat(), "status": "ready"}
 
 
 
@@ -1833,7 +1962,13 @@ async def create_lead(
         existing.reason = payload.get("reason") or existing.reason
         existing.source = payload.get("source") or existing.source
         db.commit()
-        return {"contact_key": existing.contact_key, "name": existing.name, "status": existing.status, "created": False}
+        return {
+            "contact_key": existing.contact_key,
+            "name": existing.name,
+            "status": existing.status,
+            "display_id": lead_display_id(current_user.organization.slug, existing.id),
+            "created": False,
+        }
 
     lead = Lead(
         id=str(_uuid.uuid4()),
@@ -1861,7 +1996,13 @@ async def create_lead(
             .first()
         )
         if existing:
-            return {"contact_key": existing.contact_key, "name": existing.name, "status": existing.status, "created": False}
+            return {
+                "contact_key": existing.contact_key,
+                "name": existing.name,
+                "status": existing.status,
+                "display_id": lead_display_id(current_user.organization.slug, existing.id),
+                "created": False,
+            }
         # Not a duplicate — most likely a stale org_id/assigned_to foreign key
         # (e.g. the caller's org/user row was dropped in a DB reseed). Log the
         # real DB error and surface a clear 409 instead of an opaque 500.
@@ -1885,7 +2026,13 @@ async def create_lead(
             body=f"{name} has been assigned to you",
             data={"type": "lead_assigned", "lead_id": lead.id},
         )
-    return {"contact_key": contact_key, "name": name, "status": "new", "created": True}
+    return {
+        "contact_key": contact_key,
+        "name": name,
+        "status": "new",
+        "display_id": lead_display_id(current_user.organization.slug, lead.id),
+        "created": True,
+    }
 
 
 async def get_lead_detail_for_telecaller(
@@ -2011,6 +2158,10 @@ async def get_lead_detail_for_telecaller(
         "calls": calls,
         "pre_call_brief": brief_result["brief"],
         "pre_call_brief_generated_at": brief_result["generated_at"],
+        # "ready" | "generating" — a client that wants the brief the moment it
+        # lands can re-fetch this endpoint while it says "generating" instead of
+        # holding a request open for the ~60-90s the reasoning call takes.
+        "pre_call_brief_status": brief_result["status"],
     }
 
 
@@ -2057,19 +2208,25 @@ async def rebuild_precall_brief(
     display_name = (lead_row.name if lead_row else None) or contact_key.replace("_", " ").title()
     intent_bucket = lead_card(contact_key, history_analyses, name=display_name).get("intent_bucket")
 
-    # Invalidate the cache so _get_or_build_precall_brief always regenerates,
-    # regardless of whether total_calls actually changed.
+    # Invalidate the cache so the brief is regenerated regardless of whether
+    # total_calls actually changed. Clearing the SNAPSHOT rather than the brief
+    # itself: generation is async now, so nulling pre_call_brief would leave the
+    # telecaller staring at an empty script for the ~60-90s it takes to rebuild.
     if bubble_row:
-        bubble_row.pre_call_brief = None
+        bubble_row.pre_call_brief_total_calls = None
         db.commit()
 
     brief_result = _get_or_build_precall_brief(
         db, org_id, contact_key, bubble_row, lead_row, display_name, intent_bucket,
+        force=True,
     )
     return {
         "contact_key": contact_key,
+        # The brief in hand (the previous one while the rebuild runs) — poll
+        # GET /api/leads/{contact_key} until pre_call_brief_status is "ready".
         "pre_call_brief": brief_result["brief"],
         "pre_call_brief_generated_at": brief_result["generated_at"],
+        "pre_call_brief_status": brief_result["status"],
     }
 
 
@@ -2118,6 +2275,24 @@ def _build_and_store_memory(contact_key: str, db: Session, org_id: Optional[str]
     return bubble
 
 
+def _rebuild_memory_async(call_id: str, org_id: Optional[str]) -> None:
+    """Rebuild the contact's memory bubble on its own thread + DB session.
+
+    Runs after the orchestrator has already marked the call "done" — the
+    request session it used is closed by then, so this opens a fresh one.
+    """
+    from app.database import SessionLocal
+    from app.utils.memory_bubble import contact_key_from_call_id
+
+    mem_db = SessionLocal()
+    try:
+        _build_and_store_memory(contact_key_from_call_id(call_id), mem_db, org_id)
+    except Exception as e:
+        logger.warning(f"Upload {call_id}: memory rebuild skipped: {e}")
+    finally:
+        mem_db.close()
+
+
 def _set_job(db: Session, call_id: str, *, stage: str, status: str,
              error: Optional[str] = None, audio_path: Optional[str] = None, inc_attempt: bool = False):
     """Upsert the durable ProcessingJob row — crash-safe pipeline state (see startup recovery)."""
@@ -2144,7 +2319,11 @@ def _set_job(db: Session, call_id: str, *, stage: str, status: str,
 def _process_uploaded_recording(call_id: str, audio_path: str):
     """
     Background orchestrator (runs after the upload response is sent):
-      Transcribe -> save transcript -> run lead analysis -> rebuild memory bubble.
+      Transcribe -> save transcript -> run lead analysis -> mark done.
+    Memory-bubble rebuild is dispatched onto its own thread (see
+    `_rebuild_memory_async`) rather than run inline — it's bookkeeping for
+    future calls with this contact, not something this call's own
+    transcript/analysis (what the mobile app is polling for) waits on.
     The mobile app polls /processing-status to render the stepper meanwhile.
     Opens its OWN db session (the request session is already closed here).
     """
@@ -2153,7 +2332,6 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
     from app.models import LeadAnalysis
     from app.utils.transcription import transcribe_audio
     from app.utils.lead_analyzer import analyze_call
-    from app.utils.memory_bubble import contact_key_from_call_id
 
     db = SessionLocal()
     try:
@@ -2275,14 +2453,18 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
         logger.info(f"Upload {call_id}: analysed -> {rec.lead_verdict} (bant {rec.bant_score}, "
                     f"relevant={analysis.get('is_relevant', True)})")
 
-        # ---- 3. Rebuild memory bubble for this contact ----
-        _set_job(db, call_id, stage="memory", status="running")
-        try:
-            _build_and_store_memory(contact_key_from_call_id(call_id), db, call.org_id)
-        except Exception as e:
-            logger.warning(f"Upload {call_id}: memory rebuild skipped: {e}")
-
+        # ---- 3. Mark done now — the client's poll loop already treats analysis
+        # completion (LeadAnalysis.status), not a "memory"/"done" job stage, as
+        # terminal, so the transcript/analysis are usable immediately. The memory
+        # bubble rebuild below is bookkeeping for *future* calls with this contact,
+        # not something this call's own analysis waits on — run it off-thread so it
+        # doesn't hold a worker (and this call's perceived latency) for the extra
+        # 60-90s an LLM-based rebuild can take.
         _set_job(db, call_id, stage="done", status="done", error=None)
+        org_id = call.org_id
+        threading.Thread(
+            target=_rebuild_memory_async, args=(call_id, org_id), daemon=True
+        ).start()
 
     except Exception as e:
         logger.error(f"Upload orchestrator failed for {call_id}: {e}", exc_info=True)

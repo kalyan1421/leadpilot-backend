@@ -24,12 +24,29 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
-from app.utils.sarvam import sarvam_extract
+from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 logger = logging.getLogger(__name__)
 
 _MAX_RETRIES = 2
 _RETRY_BASE = 2.0
+
+# sarvam-105b is a REASONING model: hidden reasoning tokens come out of the SAME
+# max_tokens budget as the answer. This brief's schema is the largest one in the
+# codebase (opening line + key points + 4-6 script steps + objections + checklist),
+# and a real prompt (org KB + contact memory + follow-up note) measures ~4.8k
+# completion tokens. The old 1500 budget was consumed entirely by reasoning, so
+# every generation came back with finish_reason=length, no tool call and no
+# content — surfacing as "Sarvam returned no tool_call and no parseable content"
+# on all three attempts.
+#
+# How long the model reasons is not stable run-to-run: the same prompt measured
+# 4.8k tokens once and blew straight past 8k the next time. So the budget is a
+# STARTING point that a truncation escalates (8k -> 16k -> 32k) rather than a
+# ceiling to guess right — see _call. Unused budget costs nothing; only tokens
+# actually generated are billed.
+_MAX_TOKENS = 8000
+_TOKEN_ESCALATION = 2
 
 _BRIEF_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -116,14 +133,24 @@ class PreCallBriefGenerator:
 
     def _call(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
         last = None
+        budget = _MAX_TOKENS
         for attempt in range(_MAX_RETRIES + 1):
             try:
                 if self.provider == "gemini":
                     from app.utils.gemini import gemini_extract
                     return gemini_extract(messages, schema=_BRIEF_SCHEMA, tool_name="record_precall_brief",
-                                          model=self.model, max_tokens=1500)
+                                          model=self.model, max_tokens=budget)
                 return sarvam_extract(messages, schema=_BRIEF_SCHEMA, tool_name="record_precall_brief",
-                                      model=self.model, max_tokens=1500)
+                                      model=self.model, max_tokens=budget)
+            except SarvamTruncatedError as e:
+                # Not transient: the model spent the whole budget thinking. Re-issuing
+                # the same request would burn another minute to fail identically, so
+                # escalate the budget and go again immediately (no backoff — nothing
+                # upstream needs time to recover).
+                last = e
+                budget *= _TOKEN_ESCALATION
+                logger.warning(f"precall_brief attempt {attempt + 1} truncated at "
+                               f"{e.max_tokens} tokens; retrying with {budget}")
             except Exception as e:
                 last = e
                 logger.warning(f"precall_brief attempt {attempt + 1} failed: {str(e)[:120]}")

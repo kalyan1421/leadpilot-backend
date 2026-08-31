@@ -20,6 +20,7 @@ from app.api.auth import get_current_user, require_role
 from app.database import get_db
 from app.models import Attendance, AudioCall, Lead, LeadAnalysis, LeadStageChange, Notification, Organization, User
 from app.utils.lead_intelligence import DEBRIEF_DIMENSIONS, averaged_debrief_dimensions, mmss_to_seconds
+from app.utils.lead_ids import lead_display_id
 from app.utils.memory_bubble import contact_key_from_call_id
 from app.utils.notifications import add_notification
 from app.utils.push_notifications import send_push_to_user
@@ -112,6 +113,7 @@ async def get_leads_board(
 
         out.append({
             "id": lead.id,
+            "display_id": lead_display_id(current_user.organization.slug, lead.id),
             "name": lead.name or lead.contact_key,
             "phone": lead.phone,
             "reason": lead.reason,
@@ -1672,6 +1674,7 @@ async def get_lead_detail(
 
     return {
         "id": lead.id if lead else None,
+        "display_id": lead_display_id(current_user.organization.slug, lead.id if lead else None),
         "name": (lead.name if lead else None) or contact_key.replace("_", " ").title(),
         "phone": lead.phone if lead else None,
         "reason": lead.reason if lead else None,

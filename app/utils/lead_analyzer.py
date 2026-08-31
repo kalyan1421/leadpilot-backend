@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
-from app.utils.sarvam import sarvam_extract
+from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 _MAP_WORKERS = 4  # bounded concurrency for per-chunk map calls on long transcripts
 
@@ -34,6 +34,17 @@ logger = logging.getLogger(__name__)
 
 # Retry each structured call a couple times — Sarvam can transiently 5xx / return junk args.
 _MAX_RETRIES = 2
+
+# sarvam-105b is a REASONING model: hidden reasoning tokens come out of the SAME
+# max_tokens budget as the answer, and it spends them freely. Measured against a
+# real recording from this app: a THREE-turn, 21-word transcript truncated at
+# max_tokens=4000 (finish_reason=length, completion_tokens=4000) before emitting
+# a single byte of tool call — so the old flat 4000 default failed analysis on
+# even the shortest calls, not just long ones. Start high and escalate on
+# truncation (see _call); unused budget is free, only generated tokens are
+# billed. Same root cause and same remedy as utils/precall_brief.py.
+_BASE_MAX_TOKENS = 8000
+_TOKEN_ESCALATION = 2
 _RETRY_BASE = 2.0
 
 # Map-reduce knobs: calls under one window take the fast path; longer calls are chunked.
@@ -289,16 +300,28 @@ class LeadAnalyzer:
     # -- LLM calls (with light retry) --------------------------------------
 
     def _call(self, messages: List[Dict[str, str]], schema: Dict[str, Any], tool: str,
-              max_tokens: int = 4000) -> Dict[str, Any]:
+              max_tokens: int = _BASE_MAX_TOKENS) -> Dict[str, Any]:
         last = None
+        budget = max_tokens
         for attempt in range(_MAX_RETRIES + 1):
             try:
                 if self.provider == "gemini":
                     from app.utils.gemini import gemini_extract
                     return gemini_extract(messages, schema=schema, tool_name=tool,
-                                          model=self.model, max_tokens=max_tokens)
+                                          model=self.model, max_tokens=budget)
                 return sarvam_extract(messages, schema=schema, tool_name=tool,
-                                      model=self.model, max_tokens=max_tokens)
+                                      model=self.model, max_tokens=budget)
+            except SarvamTruncatedError as e:
+                # The model spent the entire budget on hidden reasoning and never
+                # reached the tool call. Not transient: re-issuing the identical
+                # request can only truncate identically, which is what used to
+                # happen — three attempts, three truncations, analysis returns
+                # None and the call is marked failed. Escalate and retry at once;
+                # nothing upstream needs time to recover.
+                last = e
+                budget *= _TOKEN_ESCALATION
+                logger.warning(f"{tool} attempt {attempt + 1} truncated at "
+                               f"{e.max_tokens} tokens; retrying with {budget}")
             except Exception as e:
                 last = e
                 logger.warning(f"{tool} attempt {attempt + 1} failed: {str(e)[:120]}")
@@ -315,7 +338,7 @@ class LeadAnalyzer:
             # chunk size so a long chunk's response can't get truncated
             # mid-JSON the way an unconstrained label previously could at a
             # flat 4000-token budget (see _SENTIMENT_SCHEMA's label enum).
-            budget = max(4000, len(c["turns"]) * 120)
+            budget = max(_BASE_MAX_TOKENS, len(c["turns"]) * 120)
             try:
                 return self._call(msgs, _SENTIMENT_SCHEMA, "record_sentiment", max_tokens=budget)
             except Exception as e:

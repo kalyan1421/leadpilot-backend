@@ -29,12 +29,39 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _key_idx = 0  # which key we're currently using (module-global, rotates forward)
 
+
+class SarvamTruncatedError(ValueError):
+    """The generation hit max_tokens before the model finished its tool call.
+
+    Distinct from a transient failure: retrying the identical request with the
+    identical budget can only truncate again. Callers should escalate the budget
+    (see precall_brief._call) rather than simply re-issuing.
+    """
+
+    def __init__(self, message: str, *, max_tokens: Optional[int] = None,
+                 completion_tokens: Optional[int] = None):
+        super().__init__(message)
+        self.max_tokens = max_tokens
+        self.completion_tokens = completion_tokens
+
 # Brief pause before rotating on a 429 specifically — without it, a burst of rate-limit
 # errors across all keys burns through the whole rotation in milliseconds with zero
 # cooldown. Not applied to 403 (insufficient credits) — no amount of waiting fixes an
 # exhausted quota, so that case should still rotate immediately.
 _RATE_LIMIT_BACKOFF_SECONDS = 0.75
 ROLE_MAPPING_VERSION = "semantic_v1"
+
+# Budget for the speaker-role classification below. Measured 2026-08-31 on a real
+# 30-turn call: at the shipped max_tokens=500 sarvam-105b truncated 5 times out of
+# 5, and it still truncated at 2000, 4000 and 8000 — it reasons unboundedly on
+# this particular task, non-deterministically (the same request at 4000 succeeded
+# on one run and failed on another). Raising the ceiling alone therefore does not
+# fix it, and cannot: this call sits inside the per-call STT path, so a ladder of
+# 60-90s attempts would add minutes to every upload. Hence Gemini first — see
+# _identify_roles.
+_ROLE_CLASSIFY_SARVAM_TOKENS = 4000
+_ROLE_CLASSIFY_GEMINI_TOKENS = 2000
+_ROLE_CLASSIFY_ESCALATION = 2
 
 
 def _keys() -> List[str]:
@@ -43,7 +70,10 @@ def _keys() -> List[str]:
 
 def _client_for(key: str):
     from sarvamai import SarvamAI
-    return SarvamAI(api_subscription_key=key)
+    # Explicit timeout: the SDK's default read timeout is shorter than a long
+    # reasoning generation (a full pre-call brief runs ~60-90s), which surfaced as
+    # an opaque ReadTimeout mid-generation. See settings.sarvam_http_timeout.
+    return SarvamAI(api_subscription_key=key, timeout=settings.sarvam_http_timeout)
 
 
 def _is_quota_error(e: Exception) -> bool:
@@ -165,13 +195,35 @@ def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
         if reasoning_effort is not None:
             kw["reasoning_effort"] = reasoning_effort
         resp = client.chat.completions(**kw)
-        msg = resp.choices[0].message
+        choice = resp.choices[0]
+        msg = choice.message
         tcs = getattr(msg, "tool_calls", None) or []
+        finish = getattr(choice, "finish_reason", None)
         if tcs:
             args = tcs[0].function.arguments
             if isinstance(args, str):
                 args = args.strip()
-                return json.loads(args) if args else {}
+                if not args:
+                    return {}
+                try:
+                    return json.loads(args)
+                except json.JSONDecodeError as e:
+                    # Half-written arguments (`{"steps": [{"title": "Greet` …) are the
+                    # OTHER face of hitting max_tokens: the model got far enough to
+                    # start the tool call, so `tool_calls` is present, but the JSON was
+                    # cut mid-string. Classify it by finish_reason so the caller
+                    # escalates the budget instead of re-issuing the same doomed
+                    # request. A malformed payload that did NOT run out of room is a
+                    # genuine contract break and still raises JSONDecodeError.
+                    if finish == "length":
+                        used = getattr(getattr(resp, "usage", None), "completion_tokens", None)
+                        raise SarvamTruncatedError(
+                            f"Sarvam '{tool_name}' tool arguments truncated at "
+                            f"max_tokens={max_tokens} (finish_reason=length, "
+                            f"completion_tokens={used}) — raise max_tokens for this call",
+                            max_tokens=max_tokens, completion_tokens=used,
+                        ) from e
+                    raise
             return args or {}
         # Fallback: model answered in content instead of a tool call.
         content = (getattr(msg, "content", None) or "").strip()
@@ -179,7 +231,24 @@ def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
             start, end = content.find("{"), content.rfind("}") + 1
             if start != -1 and end > start:
                 return json.loads(content[start:end])
-        raise ValueError("Sarvam returned no tool_call and no parseable content")
+        # No tool call AND no content almost always means the generation was cut off
+        # at max_tokens before the model finished emitting tool arguments — the
+        # reasoning tokens are spent first, so a budget that is merely "generous for
+        # the answer" still yields a completely empty message. Say so explicitly:
+        # "no tool_call and no parseable content" on its own sent debugging down a
+        # provider/schema rabbit hole. A truncation is NOT transient — retrying the
+        # same request with the same budget can only fail again.
+        if finish == "length":
+            used = getattr(getattr(resp, "usage", None), "completion_tokens", None)
+            raise SarvamTruncatedError(
+                f"Sarvam response truncated at max_tokens={max_tokens} "
+                f"(finish_reason=length, completion_tokens={used}) before it emitted the "
+                f"'{tool_name}' tool call — raise max_tokens for this call",
+                max_tokens=max_tokens, completion_tokens=used,
+            )
+        raise ValueError(
+            f"Sarvam returned no tool_call and no parseable content (finish_reason={finish})"
+        )
 
     return _run_with_rotation(call)
 
@@ -230,6 +299,49 @@ def _seconds_to_mmss(sec: Any) -> str:
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
+def _identify_roles(messages: List[Dict[str, str]], schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Run the AGENT/LEAD classification, preferring whichever provider can
+    actually answer it.
+
+    Gemini first when configured: measured, it returns in ~6s where sarvam-105b
+    burned its entire budget on reasoning and emitted nothing at 500, 2000, 4000
+    AND 8000 tokens. That is not a budget that needs raising — it is the wrong
+    model for a one-token classification that blocks the STT pipeline. This is
+    deliberately NOT governed by settings.reasoning_provider: that switch chooses
+    the brain for post-call ANALYSIS, whereas this is a latency-critical support
+    step inside transcription.
+
+    Falls back to Sarvam (with one escalated retry) whenever Gemini is absent or
+    errors, so a deployment with no GEMINI_API_KEYS still works — just less
+    reliably. Returns None if nothing answered; the caller then keeps the
+    transcript and marks the mapping unverified rather than failing the call.
+    """
+    if settings.gemini_api_keys:
+        try:
+            from app.utils.gemini import gemini_extract
+            return gemini_extract(messages, schema=schema, tool_name="identify_call_roles",
+                                  max_tokens=_ROLE_CLASSIFY_GEMINI_TOKENS)
+        except Exception as e:  # noqa: BLE001 — any Gemini failure just falls through
+            logger.warning(f"Gemini role classification failed ({str(e)[:100]}); trying Sarvam")
+
+    budget = _ROLE_CLASSIFY_SARVAM_TOKENS
+    for attempt in range(2):
+        try:
+            return sarvam_extract(messages, schema=schema, tool_name="identify_call_roles",
+                                  max_tokens=budget)
+        except SarvamTruncatedError as e:
+            # Bounded deliberately: every attempt costs 40-90s inside the STT
+            # path, and the caller's fallback (first speaker = agent) is a
+            # tolerable degradation, unlike a multi-minute upload.
+            logger.warning(f"role classification truncated at {e.max_tokens} tokens "
+                           f"(attempt {attempt + 1})")
+            budget *= _ROLE_CLASSIFY_ESCALATION
+        except Exception as e:  # noqa: BLE001 — fail soft; STT must stay usable
+            logger.warning(f"role classification failed: {str(e)[:100]}")
+            return None
+    return None
+
+
 def _infer_agent_speaker(entries: List[Dict[str, Any]], speaker_ids: List[Any]) -> Any:
     """Identify the telecaller by conversational role, never turn order.
 
@@ -275,7 +387,7 @@ def _infer_agent_speaker(entries: List[Dict[str, Any]], speaker_ids: List[Any]) 
         "required": ["agent_speaker", "confidence"],
     }
     try:
-        result = sarvam_extract(
+        result = _identify_roles(
             [
                 {
                     "role": "system",
@@ -289,13 +401,12 @@ def _infer_agent_speaker(entries: List[Dict[str, Any]], speaker_ids: List[Any]) 
                 },
                 {"role": "user", "content": "\n".join(lines)},
             ],
-            schema=schema,
-            tool_name="identify_call_roles",
-            max_tokens=500,
+            schema,
         )
-        inferred = label_to_id.get(result.get("agent_speaker"))
-        if inferred is not None:
-            return inferred
+        if result:
+            inferred = label_to_id.get(result.get("agent_speaker"))
+            if inferred is not None:
+                return inferred
     except Exception as exc:  # fail soft; STT must still be usable
         logger.warning("Speaker-role classification failed; using fallback: %s", exc)
 

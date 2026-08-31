@@ -26,7 +26,7 @@ import time
 from typing import Dict, Any, List, Optional
 
 from app.config import settings
-from app.utils.sarvam import sarvam_extract
+from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,17 @@ logger = logging.getLogger(__name__)
 # every call analysed for that contact.
 _MAX_RETRIES = 2
 _RETRY_BASE = 2.0
+
+# sarvam-105b is a REASONING model: hidden reasoning tokens come out of the SAME
+# max_tokens budget as the answer. Measured 2026-08-31 against six real analysed
+# calls for one contact, the old flat 2000 truncated on ALL THREE attempts
+# (finish_reason=length, completion_tokens=2000) — so build() returned None and,
+# because every caller guards on `if not bubble`, the contact's memory silently
+# never updated. Start high and escalate on truncation (see _call); unused budget
+# is free, only generated tokens are billed. Same fix as lead_analyzer.py and
+# precall_brief.py.
+_BASE_MAX_TOKENS = 8000
+_TOKEN_ESCALATION = 2
 
 # Bounds the memory-bubble prompt to the most recent N calls regardless of how many
 # total calls a contact has had. Without this, a high-touch lead's every new call
@@ -177,6 +188,7 @@ class MemoryBubbleBuilder:
         """LLM call with a light retry — see the module-level comment on
         _MAX_RETRIES for why this exists."""
         last: Optional[Exception] = None
+        budget = _BASE_MAX_TOKENS
         for attempt in range(_MAX_RETRIES + 1):
             try:
                 return sarvam_extract(
@@ -187,8 +199,17 @@ class MemoryBubbleBuilder:
                             "content": _MEMORY_PROMPT.format(calls_block=calls_block, shown_desc=shown_desc),
                         },
                     ],
-                    schema=_MEMORY_SCHEMA, tool_name="record_memory", model=self.model, max_tokens=2000,
+                    schema=_MEMORY_SCHEMA, tool_name="record_memory", model=self.model, max_tokens=budget,
                 )
+            except SarvamTruncatedError as e:
+                # Not transient — the model spent the budget thinking and never
+                # reached the tool call, so an identical retry can only truncate
+                # identically. Escalate and go again immediately; nothing
+                # upstream needs time to recover.
+                last = e
+                budget *= _TOKEN_ESCALATION
+                logger.warning(f"memory_bubble attempt {attempt + 1} truncated at "
+                               f"{e.max_tokens} tokens; retrying with {budget}")
             except Exception as e:
                 last = e
                 logger.warning(f"memory_bubble attempt {attempt + 1} failed: {str(e)[:120]}")

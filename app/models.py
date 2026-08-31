@@ -491,6 +491,26 @@ class CaptureTelemetry(Base):
     device_manufacturer = Column(String(100), nullable=True, index=True)
     device_model = Column(String(150), nullable=True)
     os_version = Column(String(50), nullable=True)
+    # "auto" = a real capture attempt after a call; "diagnostic" = the user ran
+    # the in-app Recording Check by hand. Kept apart so a support session
+    # re-running the check ten times can't distort the real-world failure rate
+    # that capture-stats reports.
+    source = Column(String(20), nullable=False, server_default="auto", index=True)
+    # Android API level (24, 33, 35…). The OS *name* isn't enough to reason
+    # about the storage-permission model: the rules change at 29/30/33, and
+    # "which API level does this fail from" is exactly the question the
+    # sideloaded-app All-files-access restriction poses.
+    sdk_int = Column(Integer, nullable=True, index=True)
+    # What storage access the app actually ended up with: "all_files"
+    # (MANAGE_EXTERNAL_STORAGE) | "media_audio" (READ_MEDIA_AUDIO) |
+    # "legacy" (READ_EXTERNAL_STORAGE) | "none". A scan that finds nothing
+    # means something completely different at each level.
+    access_level = Column(String(20), nullable=True, index=True)
+    # Free-form diagnostic snapshot (folders probed + whether each existed /
+    # was readable / held audio, permission states, counts). Deliberately
+    # carries NO filenames — OEM dialers put the contact's name and number in
+    # them, and this table is documented as PII-free.
+    details = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
 
     def __repr__(self):
