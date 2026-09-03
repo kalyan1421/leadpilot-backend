@@ -6,6 +6,8 @@ import re
 import tempfile
 import threading
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import List, Dict, Any, Optional
@@ -13,7 +15,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File, Form, BackgroundTasks
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import INCLUDE_ARCHIVED_LEADS, get_db
 from app.ratelimit import limiter
 from app.models import AudioCall
 from app.schemas import AudioCallResponse, AudioCallUpdate, LeadAnalysisUpdate
@@ -34,11 +36,61 @@ _ALLOWED_UPLOAD_EXTENSIONS = {
     "mp3", "mpeg", "m4a", "wav", "aac", "ogg", "flac", "amr", "3gp", "mp4",
 }
 
+# How an uploaded recording reached us. Anything else the client sends is
+# stored as NULL rather than rejected: this is a reporting/analytics label, so
+# a client sending an unknown value should still get its call transcribed.
+_CAPTURE_SOURCES = {
+    "app_call",
+    "auto_detected_realtime",
+    "auto_detected_backfill",
+    "manual_upload",
+}
+
 # A real call recording is minutes of compressed audio — a few MB at most.
 # 200MB comfortably covers a very long/high-bitrate call with headroom, while
 # still bounding how much memory (and later, LLM/storage cost) a single
 # upload can force the server to commit; there was previously no cap at all.
 _MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+
+# get_audio_file_path (Supabase mode) has no timeout of its own on its
+# list+download SDK calls. 60s is generous for even a large recording on a
+# slow connection while still turning a hung Storage response into a
+# retryable failure instead of an indefinitely blocked pipeline thread.
+_SUPABASE_RESOLVE_TIMEOUT_SECONDS = 60
+
+# Crash-recovery used to spin up one unmanaged raw thread per stuck job with
+# no cap at all — a deploy that catches a large batch of orgs mid-upload
+# could fire off dozens of concurrent transcribe+analyse pipelines (each
+# opening its own DB session, each hammering Sarvam/Gemini) right as the app
+# is cold-starting, which could itself trigger the DB-pool exhaustion the
+# session-lifetime fix above targets. Bounded, persistent (not a `with`
+# block — recover_stuck_jobs must return immediately, not block startup
+# waiting for every recovered job to finish) executor instead.
+_RECOVERY_MAX_CONCURRENT = 3
+_recovery_executor = ThreadPoolExecutor(
+    max_workers=_RECOVERY_MAX_CONCURRENT, thread_name_prefix="pipeline-recovery"
+)
+
+
+# Magic-byte signatures for the formats we can reliably sniff. Extensions not
+# listed here (aac, amr, 3gp — no reliable universal signature) are accepted
+# on extension alone, same as before this check existed. This only catches
+# the "renamed .txt/.jpg to .mp3" case for formats we CAN verify — it is not
+# a full audio validator (a corrupt-but-correctly-headered file still passes,
+# and is caught later by Sarvam's own job-failure/empty-output paths).
+def _looks_like_audio(file_bytes: bytes, ext: str) -> bool:
+    head = file_bytes[:16]
+    if ext in ("mp3", "mpeg"):
+        return head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    if ext == "wav":
+        return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if ext in ("m4a", "mp4", "3gp"):
+        return head[4:8] == b"ftyp"
+    if ext == "ogg":
+        return head[:4] == b"OggS"
+    if ext == "flac":
+        return head[:4] == b"fLaC"
+    return True  # can't reliably sniff this format — extension check already ran
 
 
 async def _read_upload_capped(file: UploadFile, max_bytes: int = _MAX_UPLOAD_BYTES) -> bytes:
@@ -333,8 +385,15 @@ async def get_calls_count(
     Returns:
         Total count of calls
     """
-    count = db.query(AudioCall).filter(AudioCall.org_id == current_user.org_id).count()
-    return {"total": count}
+    query = db.query(AudioCall).filter(AudioCall.org_id == current_user.org_id)
+    if _scoping_active(current_user):
+        # Bulk call endpoints are founder-web surfaces (the mobile app never
+        # calls this one or the list below), so scoping a telecaller to their
+        # own calls closes the org-wide read without changing any shipped
+        # screen. Unlike the per-call guard, an aggregate count has no single
+        # lead to attribute, so telecaller_id is the whole rule here.
+        query = query.filter(AudioCall.telecaller_id == current_user.id)
+    return {"total": query.count()}
 
 
 @router.get("/{call_id}", response_model=AudioCallResponse)
@@ -357,10 +416,12 @@ async def get_call(
     Returns:
         Call information
     """
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(
@@ -385,10 +446,12 @@ async def download_audio(
     filter, letting any caller download another org's call recording by
     guessing call_id.
     """
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(
@@ -578,7 +641,12 @@ async def _ensure_semantic_speaker_roles(call: AudioCall, db: Session) -> Dict[s
     from app.utils.sarvam import ROLE_MAPPING_VERSION, reclassify_transcript_roles
 
     transcript = dict(call.transcript or {}) if isinstance(call.transcript, dict) else {}
-    if transcript.get("role_mapping") == ROLE_MAPPING_VERSION:
+    # Also matches "semantic_v1_low_confidence" — a shaky-but-real
+    # classification already ran; re-running it on every call-detail view
+    # isn't free (a real LLM call each time) and isn't guaranteed to answer
+    # differently. Only "first_speaker_fallback_v1" (classification never
+    # actually ran) is still eligible for this one-time repair.
+    if str(transcript.get("role_mapping") or "").startswith(ROLE_MAPPING_VERSION):
         return transcript
 
     turns = transcript.get("turns") or []
@@ -621,10 +689,12 @@ async def get_transcript(
     Returns:
         Transcript JSON data
     """
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(
@@ -666,10 +736,13 @@ async def list_calls(
         List of call records
     """
     # Order by created_at descending (newest first) and apply pagination
+    query = db.query(AudioCall).filter(AudioCall.org_id == current_user.org_id)
+    if _scoping_active(current_user):
+        # See get_calls_count: founder-web surface, scoped to the caller's own
+        # calls rather than the whole org's.
+        query = query.filter(AudioCall.telecaller_id == current_user.id)
     calls = (
-        db.query(AudioCall)
-        .filter(AudioCall.org_id == current_user.org_id)
-        .order_by(AudioCall.created_at.desc())
+        query.order_by(AudioCall.created_at.desc())
         .offset(skip)
         .limit(limit)
         .all()
@@ -698,10 +771,12 @@ async def update_call(
     Returns:
         Updated call record
     """
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(
@@ -744,10 +819,12 @@ async def delete_call(
         call_id: Unique identifier for the call
         db: Database session
     """
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(
@@ -796,10 +873,12 @@ async def get_lead_analysis(
     have org_id=NULL — filtering on that column directly 404'd legitimate
     same-org requests. AudioCall.org_id is always reliable."""
     from app.models import LeadAnalysis
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"No lead analysis found for call {call_id}")
@@ -845,10 +924,12 @@ async def update_lead_analysis(
     """
     from app.models import LeadAnalysis
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"No lead analysis found for call {call_id}")
@@ -897,10 +978,12 @@ async def run_lead_analysis(
     from app.models import LeadAnalysis
     from app.utils.lead_analyzer import analyze_call
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1000,10 +1083,12 @@ async def get_call_header(
     from app.models import Lead, User
     from app.utils.memory_bubble import contact_key_from_call_id
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1057,10 +1142,12 @@ async def get_call_score(
         telecaller_score, mmss_to_seconds,
     )
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1219,10 +1306,12 @@ async def chat_with_call(
     if not question:
         raise HTTPException(status_code=422, detail="question is required")
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1427,6 +1516,12 @@ async def get_memory_bubble(
     carries no client-breakage risk.
     """
     from app.models import MemoryBubble
+    # Addressed by contact_key, not call_id, so _guard_call_access never sees
+    # it — this route needs its own check or it stays a side door onto the
+    # richest single artefact about someone else's lead. 404, not 403, for the
+    # same reason as everywhere else: 403 confirms the contact exists.
+    if _scoping_active(current_user) and contact_key not in _assigned_contact_keys(db, current_user):
+        raise HTTPException(status_code=404, detail=f"No memory bubble for contact {contact_key}")
     record = (
         db.query(MemoryBubble)
         .filter(MemoryBubble.contact_key == contact_key, MemoryBubble.org_id == current_user.org_id)
@@ -1454,10 +1549,12 @@ async def get_memory_bubble_for_call(
     from app.models import MemoryBubble
     from app.utils.memory_bubble import contact_key_from_call_id
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1535,10 +1632,12 @@ async def rebuild_memory_bubble_for_call(
     """
     from app.utils.memory_bubble import contact_key_from_call_id
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1557,7 +1656,13 @@ async def rebuild_memory_bubble(
 
     Auth required (see get_inbox pattern) — org_id unconditionally scopes both
     the call-gathering and the bubble upsert.
+
+    Also contact-addressed, so it needs the same explicit lead-ownership check
+    as get_memory_bubble — otherwise a telecaller could not only read but
+    regenerate (at real LLM cost) the bubble for a teammate's lead.
     """
+    if _scoping_active(current_user) and contact_key not in _assigned_contact_keys(db, current_user):
+        raise HTTPException(status_code=404, detail=f"No memory bubble for contact {contact_key}")
     return await _rebuild_and_persist_bubble(contact_key, current_user.org_id, db)
 
 
@@ -1634,8 +1739,122 @@ def _all_analyses_by_contact(
             "agent_total_score": (la.agent_debrief or {}).get("total_score") if la.agent_debrief else None,
             "sentiment_score": sentiment_score(la.sentiment_arc or []),  # for the per-call trend
             "sentiment_label": call_sentiment_label(la.sentiment_arc or []),  # positive/neutral/negative/None
+            "capture_source": call.capture_source,
         })
     return grouped
+
+
+def _scoping_active(current_user) -> bool:
+    """Whether per-telecaller lead scoping applies to THIS caller.
+
+    Both halves matter: the org must have opted in (LEAD_ASSIGNMENT_SPEC P0-4,
+    so one client's rollout can't break another's), and the caller must be a
+    telecaller — founder and ad_manager keep org-wide visibility by design.
+    """
+    return bool(getattr(current_user.organization, "strict_lead_scoping", False)) and (
+        current_user.role == "telecaller"
+    )
+
+
+def _assigned_contact_keys(db: Session, current_user) -> set:
+    """The contact_keys of every lead assigned to this telecaller."""
+    from app.models import Lead
+
+    return {
+        key
+        for (key,) in db.query(Lead.contact_key).filter(
+            Lead.org_id == current_user.org_id, Lead.assigned_to == current_user.id
+        )
+    }
+
+
+def _may_see_call(db: Session, call, current_user) -> bool:
+    """
+    Closes LEAD_ASSIGNMENT_SPEC's P0.5 gap: scoping `get_inbox` and lead detail
+    shut the two loudest doors, but every per-call endpoint here
+    (`/{call_id}`, `/audio`, `/transcript`, `/lead-analysis`, `/score`,
+    `/memory`, `/processing-status`, `/chat`, …) still filtered by org_id
+    alone, so a telecaller who knew or guessed a call_id could read a
+    teammate's lead's recording and full AI analysis.
+
+    Ownership is deliberately NOT just `AudioCall.telecaller_id == me`. A lead
+    assigned to me can hold calls someone else placed or uploaded — a founder
+    uploading a recording on my behalf, or a lead reassigned to me mid-cycle —
+    and the mobile Lead Detail screen lists that whole history via
+    _gather_contact_calls, which is contact-scoped, not telecaller-scoped.
+    Filtering on telecaller_id alone would render those rows and then 404 on
+    tap. So: my call, or a call on my lead.
+    """
+    if not _scoping_active(current_user):
+        return True
+    if call.telecaller_id == current_user.id:
+        return True
+    from app.utils.memory_bubble import contact_key_from_call_id
+
+    return contact_key_from_call_id(call.call_id) in _assigned_contact_keys(db, current_user)
+
+
+def _guard_call_access(db: Session, call, current_user):
+    """404 (never 403) when a telecaller reaches a call outside their own leads.
+
+    404 for the same reason lead detail returns one: 403 confirms the call
+    exists, which is itself the information being withheld.
+    """
+    if call is not None and not _may_see_call(db, call, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Call with ID {call.call_id} not found",
+        )
+    return call
+
+
+def find_lead_by_phone(db: Session, org_id: str, phone: Optional[str], include_deleted: bool = False):
+    """
+    The single source of truth for "is this phone number already a lead in this
+    org?" — used by both the dedupe probe and the hard duplicate rejection in
+    create_lead, so the warning the telecaller sees while typing and the error
+    they get on save can never disagree.
+
+    Matching is on the normalised number, not the raw string: +91 98765 43210,
+    098765 43210 and 9876543210 are one person. Two passes, because leads
+    created before phone-primary contact_keys existed are keyed by a name slug
+    and only carry the number in `Lead.phone`:
+
+      1. contact_key == normalise(phone)  — indexed, catches every modern lead.
+      2. a scan of the org's leads whose `phone` normalises to the same key.
+
+    Pass 2 is an org-bounded table scan. That is acceptable at a sales-floor's
+    lead volume and is what the pre-existing dedupe endpoint already did; the
+    alternative (a normalised-phone column + index) is a migration this feature
+    doesn't need. Returns the Lead or None.
+
+    Soft-deleted leads are excluded by default — an archived lead must not
+    block its number from being added again — but `include_deleted=True` lets
+    create_lead find and revive the archived row instead of spawning a second
+    one for the same person.
+    """
+    from app.models import Lead
+    from app.utils.memory_bubble import normalize_phone
+
+    key = normalize_phone(phone)
+    if not key:
+        return None
+
+    # Archived leads are filtered out globally (see app/database.py), so
+    # include_deleted is an explicit opt-back-in rather than an extra filter.
+    query = db.query(Lead)
+    if include_deleted:
+        query = query.execution_options(**{INCLUDE_ARCHIVED_LEADS: True})
+    query = query.filter(Lead.org_id == org_id)
+
+    exact = query.filter(Lead.contact_key == key).first()
+    if exact is not None:
+        return exact
+
+    for lead in query.filter(Lead.phone.isnot(None)).all():
+        if normalize_phone(lead.phone) == key:
+            return lead
+    return None
 
 
 def _pick_telecaller_for_assignment(db: Session, org_id: str) -> Optional[str]:
@@ -1694,7 +1913,7 @@ async def get_inbox(
     from app.models import Lead
     from app.utils.lead_intelligence import lead_card, inbox_header
 
-    scoped = bool(current_user.organization.strict_lead_scoping) and current_user.role == "telecaller"
+    scoped = _scoping_active(current_user)
 
     if scoped:
         grouped = _all_analyses_by_contact(db, current_user.org_id, telecaller_id=current_user.id)
@@ -1744,10 +1963,12 @@ async def get_processing_status(
     """
     from app.models import LeadAnalysis
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1824,10 +2045,12 @@ async def get_translated_transcript(
     import asyncio
     from app.utils.translation import translate_turns, detect_language, SUPPORTED_LANGS
 
-    call = (
+    call = _guard_call_access(
+        db,
         db.query(AudioCall)
         .filter(AudioCall.call_id == call_id, AudioCall.org_id == current_user.org_id)
-        .first()
+        .first(),
+        current_user,
     )
     if not call:
         raise HTTPException(status_code=404, detail=f"Call {call_id} not found")
@@ -1868,27 +2091,43 @@ async def dedupe_lead(
 ):
     """
     Duplicate check for the Add Outbound Lead screen ("already in your leads").
-    Matches on normalised phone digits. Registered BEFORE /leads/{contact_key}
-    so 'dedupe' is not captured as a contact key.
+    Registered BEFORE /leads/{contact_key} so 'dedupe' is not captured as a
+    contact key.
+
+    This is only the early WARNING — create_lead below rejects the duplicate
+    outright, so a telecaller who ignores or never sees this banner (offline,
+    a race with a teammate saving the same number) still cannot create a second
+    row. Both paths call find_lead_by_phone, so they can never disagree.
 
     Auth required (see get_inbox pattern) — org_id unconditionally scopes the
     match. There is no evidence anywhere in this codebase that cross-org phone
     matching here was an intentional fraud/spam-detection feature (no such
     comment, docstring, or product doc found) — this was the same
     org-unscoped-by-oversight bug as Lead/MemoryBubble, so it's scoped like
-    every other fixed endpoint rather than left alone. This route also has no
-    live caller in the Flutter or web apps today, so hardening it carries no
-    client-breakage risk.
+    every other fixed endpoint rather than left alone.
     """
-    from app.models import Lead
-    digits = re.sub(r"\D", "", phone or "")
-    if not digits:
+    from app.models import User
+
+    existing = find_lead_by_phone(db, current_user.org_id, phone)
+    if existing is None:
         return {"duplicate": False}
-    query = db.query(Lead).filter(Lead.phone.isnot(None), Lead.org_id == current_user.org_id)
-    for lead in query.all():
-        if re.sub(r"\D", "", lead.phone or "")[-10:] == digits[-10:] and digits[-10:]:
-            return {"duplicate": True, "contact_key": lead.contact_key, "name": lead.name}
-    return {"duplicate": False}
+
+    owner = (
+        db.query(User).filter(User.id == existing.assigned_to).first()
+        if existing.assigned_to
+        else None
+    )
+    return {
+        "duplicate": True,
+        "contact_key": existing.contact_key,
+        "name": existing.name,
+        # Who already owns it: without this the warning says "already in your
+        # leads" to a telecaller who, under strict scoping, cannot open it —
+        # a dead end. Naming the owner turns it into "call Priya", and stays
+        # inside the org the caller already belongs to.
+        "assigned_to_name": owner.name if owner else None,
+        "created_at": existing.created_at.isoformat() if existing.created_at else None,
+    }
 
 
 @intel_router.post("/leads", status_code=status.HTTP_201_CREATED)
@@ -1899,87 +2138,153 @@ async def create_lead(
 ):
     """
     Create a lead (the 'Save Lead' action). Appears in the inbox immediately as
-    'New'. If a lead with the same contact_key exists (within the same org),
-    returns it (idempotent).
+    'New'.
 
-    Auth required (see get_inbox pattern) — org_id/telecaller_id are always
-    stamped from the caller's own identity. Both the Flutter app (via
-    HttpApiClient, which attaches a bearer token whenever the user is logged
-    in) and the web app (via authedRequest, which refuses to fire without a
-    token) already call this route only when authenticated.
+    Phone is REQUIRED and is the identity of the lead. It used to be optional,
+    which meant a name-only lead fell back to a name slug for its contact_key —
+    and a name slug cannot dedupe ("Rakesh S." and "Rakesh Sharma" are the same
+    person and two rows), cannot attach a later call recording, and cannot be
+    dialled. Every real lead has a number; requiring it is what makes the
+    duplicate rule below enforceable at all.
+
+    A number already in the org is REJECTED with 409 rather than silently
+    returning the existing row. The old idempotent-merge behaviour quietly
+    discarded the new enquiry's reason/source and told the caller nothing, so
+    two telecallers working the same number both believed they had saved it.
+
+    Auth required — org_id and provenance are always stamped from the caller's
+    own identity, never from the payload.
     """
     import uuid as _uuid
     from sqlalchemy.exc import IntegrityError
-    from app.models import Lead
-    from app.utils.memory_bubble import normalize_phone, slugify_contact
+    from app.models import Lead, User
+    from app.utils.memory_bubble import normalize_phone
 
     name = (payload.get("name") or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="name is required")
 
+    raw_phone = (payload.get("phone") or "").strip()
+    if not raw_phone:
+        raise HTTPException(status_code=400, detail="phone is required")
+    contact_key = normalize_phone(raw_phone)
+    # normalize_phone strips country/trunk prefixes and non-digits; anything
+    # under 10 digits left after that is a typo or a landline fragment, not a
+    # number the telecaller can call back or that a recording can key against.
+    if len(contact_key) < 10:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a valid phone number (at least 10 digits).",
+        )
+
     org_id = current_user.org_id
-    telecaller_id = current_user.id
+
+    # Hard duplicate rule. include_deleted=True so an ARCHIVED lead for this
+    # number is revived below instead of either 409-ing (which would make an
+    # archived number permanently un-addable) or spawning a second row that
+    # splits the contact's call history across two leads.
+    existing = find_lead_by_phone(db, org_id, raw_phone, include_deleted=True)
+    if existing is not None and existing.deleted_at is None:
+        owner = (
+            db.query(User).filter(User.id == existing.assigned_to).first()
+            if existing.assigned_to
+            else None
+        )
+        owner_note = f" It is assigned to {owner.name}." if owner else " It is currently unassigned."
+        raise HTTPException(
+            status_code=409,
+            detail=f"{existing.name or 'A lead'} already exists with this phone number.{owner_note}",
+            headers={"X-Lead-Contact-Key": existing.contact_key},
+        )
 
     # LEAD_ASSIGNMENT_SPEC P0-1: a telecaller creating a lead remains its
     # owner (self-assignment, as today). A founder/ad_manager (or any future
     # role) creating a lead on behalf of the team must NOT become its
     # telecaller owner — that would make it invisible to every actual
-    # telecaller once P0-2 scoping is live. Round-robin assign instead.
-    assigned_to = (
-        telecaller_id
-        if current_user.role == "telecaller"
-        else _pick_telecaller_for_assignment(db, org_id)
-    )
-
-    # Phone-primary, same convention as upload_recording — a call uploaded
-    # later for this same phone (no override) derives its own contact_key
-    # the identical way, so it correctly attaches to THIS lead instead of
-    # spawning an orphaned second one. Only fall back to a name slug when no
-    # phone was given.
-    phone_slug = normalize_phone(payload.get("phone"))
-    name_slug = slugify_contact(name)
-    contact_key = phone_slug or name_slug
-
-    existing = (
-        db.query(Lead)
-        .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
-        .first()
-    )
-    # A phone was given but this lead already exists under its OLD name-slug
-    # key (created before a phone number was on file, or before this fix) —
-    # two different display names for the same real person (a typo,
-    # "Rakesh S." vs "Rakesh Sharma") also slugify differently. Reuse that
-    # row instead of spawning a second, orphaned Lead/history split.
-    if existing is None and phone_slug and phone_slug != name_slug:
-        existing = (
-            db.query(Lead)
-            .filter(Lead.contact_key == name_slug, Lead.org_id == org_id)
+    # telecaller once P0-2 scoping is live. They may now name the telecaller
+    # explicitly (the founder web "Add Lead" form's Assign-to dropdown);
+    # round-robin remains the fallback when they don't.
+    requested_owner = (payload.get("assigned_to") or "").strip() or None
+    if requested_owner and current_user.role == "telecaller":
+        # A telecaller handing their own lead to a teammate is a reassignment,
+        # which is a founder action (PATCH /leads/{id}/details). Ignoring the
+        # field silently would look like it worked.
+        raise HTTPException(status_code=403, detail="Only a founder can assign a lead to another telecaller.")
+    if requested_owner:
+        owner = (
+            db.query(User)
+            .filter(
+                User.id == requested_owner,
+                User.org_id == org_id,
+                User.role == "telecaller",
+                User.is_active == True,  # noqa: E712
+            )
             .first()
         )
-    if existing:
-        # update light fields, keep it idempotent
-        existing.phone = payload.get("phone") or existing.phone
+        if owner is None:
+            raise HTTPException(
+                status_code=422,
+                detail="assigned_to must be an active telecaller on this organisation",
+            )
+        assigned_to = owner.id
+    elif current_user.role == "telecaller":
+        assigned_to = current_user.id
+    else:
+        assigned_to = _pick_telecaller_for_assignment(db, org_id)
+
+    if existing is not None:
+        # Archived lead for this same number — revive it rather than insert a
+        # duplicate. Reusing the row keeps every call, transcript and memory
+        # bubble already keyed to its contact_key attached to the person, which
+        # a fresh row would strand. It re-enters the pipeline as a new enquiry:
+        # cleared delete markers, stage back to New, fresh assignment and fresh
+        # provenance (whoever re-added it is now its creator of record).
+        existing.deleted_at = None
+        existing.deleted_by = None
+        existing.name = name
+        existing.phone = raw_phone
         existing.reason = payload.get("reason") or existing.reason
         existing.source = payload.get("source") or existing.source
+        existing.status = "new"
+        existing.pipeline_stage = "New"
+        existing.assigned_to = assigned_to
+        existing.created_by = current_user.id
+        existing.created_by_role = current_user.role
         db.commit()
+        logger.info(
+            "lead.restored id=%s org_id=%s by_user=%s assigned_to=%s",
+            existing.id, org_id, current_user.id, assigned_to,
+        )
+        if assigned_to and assigned_to != current_user.id:
+            await asyncio.to_thread(
+                send_push_to_user,
+                db, assigned_to,
+                title="New lead assigned",
+                body=f"{name} has been assigned to you",
+                data={"type": "lead_assigned", "lead_id": existing.id},
+            )
         return {
             "contact_key": existing.contact_key,
-            "name": existing.name,
-            "status": existing.status,
+            "name": name,
+            "status": "new",
             "display_id": lead_display_id(current_user.organization.slug, existing.id),
-            "created": False,
+            "created": True,
+            "restored": True,
         }
 
     lead = Lead(
         id=str(_uuid.uuid4()),
         contact_key=contact_key,
         name=name,
-        phone=payload.get("phone"),
+        phone=raw_phone,
         reason=payload.get("reason"),
         source=payload.get("source"),
         status="new",
         org_id=org_id,
         assigned_to=assigned_to,
+        # Provenance: who put this lead in, and in what capacity at the time.
+        created_by=current_user.id,
+        created_by_role=current_user.role,
     )
     db.add(lead)
     try:
@@ -1987,22 +2292,21 @@ async def create_lead(
     except IntegrityError as exc:
         db.rollback()
         # Two "Save Lead" requests for the same (org_id, contact_key) can both
-        # pass the existence check above and race to INSERT; the loser hits the
-        # uq_leads_org_contact_key unique constraint. Re-query and return the row
-        # that won, keeping the endpoint idempotent as documented.
+        # pass the duplicate check above and race to INSERT; the loser hits the
+        # uq_leads_org_contact_key unique constraint. The winner's row is the
+        # real duplicate the caller must be told about — same 409 as above, so
+        # the race and the ordinary case are indistinguishable to the client.
         existing = (
             db.query(Lead)
             .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
             .first()
         )
         if existing:
-            return {
-                "contact_key": existing.contact_key,
-                "name": existing.name,
-                "status": existing.status,
-                "display_id": lead_display_id(current_user.organization.slug, existing.id),
-                "created": False,
-            }
+            raise HTTPException(
+                status_code=409,
+                detail=f"{existing.name or 'A lead'} already exists with this phone number.",
+                headers={"X-Lead-Contact-Key": existing.contact_key},
+            )
         # Not a duplicate — most likely a stale org_id/assigned_to foreign key
         # (e.g. the caller's org/user row was dropped in a DB reseed). Log the
         # real DB error and surface a clear 409 instead of an opaque 500.
@@ -2032,6 +2336,7 @@ async def create_lead(
         "status": "new",
         "display_id": lead_display_id(current_user.organization.slug, lead.id),
         "created": True,
+        "restored": False,
     }
 
 
@@ -2072,11 +2377,11 @@ async def get_lead_detail_for_telecaller(
     (not 403) so the response doesn't confirm the lead exists under someone
     else's ownership.
     """
-    from app.models import MemoryBubble, Lead
+    from app.models import MemoryBubble, Lead, User
     from app.utils.lead_intelligence import lead_card
 
     org_id = current_user.org_id
-    scoped = bool(current_user.organization.strict_lead_scoping) and current_user.role == "telecaller"
+    scoped = _scoping_active(current_user)
     # Card summary (lead score/verdict/tags) AND call history both include
     # not_relevant calls now: the analyzer scores every dimension on its own
     # merits even for off-topic calls (a genuine wrong number simply scores low
@@ -2094,6 +2399,11 @@ async def get_lead_detail_for_telecaller(
         db.query(Lead)
         .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
         .first()
+    )
+    creator = (
+        db.query(User).filter(User.id == lead_row.created_by).first()
+        if lead_row and lead_row.created_by
+        else None
     )
 
     if not history_analyses and not lead_row:
@@ -2143,6 +2453,10 @@ async def get_lead_detail_for_telecaller(
             # signed-in telecaller's own calls, so merely opening a lead that
             # has someone else's (or an imported) call never adds a phantom.
             "telecaller_id": a.get("telecaller_id"),
+            # "auto_detected_*" when the call was picked up without the
+            # telecaller going through the app's Call button — the app badges
+            # those so a call that appeared on its own is explainable.
+            "capture_source": a.get("capture_source"),
         }
         for a in reversed(history_analyses)
     ]
@@ -2162,6 +2476,13 @@ async def get_lead_detail_for_telecaller(
         # lands can re-fetch this endpoint while it says "generating" instead of
         # holding a request open for the ~60-90s the reasoning call takes.
         "pre_call_brief_status": brief_result["status"],
+        # Who added this lead. Mostly the telecaller themselves, but when a
+        # founder adds one and assigns it out, the person picking up the phone
+        # should be able to see where it came from rather than find an
+        # unexplained new lead in their list. Null for leads created before
+        # provenance was tracked — the app renders nothing rather than guessing.
+        "created_by_name": creator.name if creator else None,
+        "created_by_role": lead_row.created_by_role if lead_row else None,
     }
 
 
@@ -2185,7 +2506,7 @@ async def rebuild_precall_brief(
     from app.utils.lead_intelligence import lead_card
 
     org_id = current_user.org_id
-    scoped = bool(current_user.organization.strict_lead_scoping) and current_user.role == "telecaller"
+    scoped = _scoping_active(current_user)
     lead_row = (
         db.query(Lead)
         .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
@@ -2293,11 +2614,22 @@ def _rebuild_memory_async(call_id: str, org_id: Optional[str]) -> None:
         mem_db.close()
 
 
-def _set_job(db: Session, call_id: str, *, stage: str, status: str,
+def _set_job(call_id: str, *, stage: str, status: str,
              error: Optional[str] = None, audio_path: Optional[str] = None, inc_attempt: bool = False):
-    """Upsert the durable ProcessingJob row — crash-safe pipeline state (see startup recovery)."""
+    """Upsert the durable ProcessingJob row — crash-safe pipeline state (see startup recovery).
+
+    Opens and closes its own short-lived session rather than taking a caller's
+    `db` — callers used to have to keep one session open for their entire
+    pipeline run just so this could piggyback on it (see
+    `_process_uploaded_recording`'s docstring for why that mattered), and a
+    caller whose own session was left in a bad state by an earlier exception
+    could make this call fail right when it's most needed (recording the
+    failure).
+    """
     import uuid as _uuid
+    from app.database import SessionLocal
     from app.models import ProcessingJob
+    db = SessionLocal()
     try:
         job = db.query(ProcessingJob).filter(ProcessingJob.call_id == call_id).first()
         if not job:
@@ -2314,6 +2646,8 @@ def _set_job(db: Session, call_id: str, *, stage: str, status: str,
     except Exception as e:
         db.rollback()
         logger.warning(f"ProcessingJob update failed for {call_id}: {e}")
+    finally:
+        db.close()
 
 
 def _process_uploaded_recording(call_id: str, audio_path: str):
@@ -2325,7 +2659,16 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
     future calls with this contact, not something this call's own
     transcript/analysis (what the mobile app is polling for) waits on.
     The mobile app polls /processing-status to render the stepper meanwhile.
-    Opens its OWN db session (the request session is already closed here).
+
+    Opens a fresh, SHORT-LIVED db session around each DB touchpoint rather
+    than one session for the whole function. Transcription and analysis are
+    both network-bound calls to Sarvam/Gemini that can each take from seconds
+    to several minutes (map-reduce + token-budget-escalation retries on a
+    long call) — holding a session open across that idle time used to tie up
+    one of a 15-connection pool (`pool_size=5, max_overflow=10`, see
+    `app/database.py`) for the entire pipeline run, so a burst of uploads
+    finishing around the same time could starve ordinary request-scoped
+    sessions (dashboard reads, other telecallers' uploads) of a connection.
     """
     import uuid as _uuid
     from app.database import SessionLocal
@@ -2333,51 +2676,97 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
     from app.utils.transcription import transcribe_audio
     from app.utils.lead_analyzer import analyze_call
 
-    db = SessionLocal()
     try:
-        # Idempotency: recovery may re-dispatch a job left 'running' by a crash. If the call
-        # was already analysed, don't redo the paid transcribe+analysis — just mark it done.
-        if db.query(LeadAnalysis).filter(LeadAnalysis.call_id == call_id,
-                                         LeadAnalysis.status == "completed").first():
-            _set_job(db, call_id, stage="done", status="done")
-            return
+        # ---- Stage 0: idempotency + load what the rest of the function needs
+        # as plain locals, then close. `org_id` is read once here and reused
+        # throughout — it can't change for an existing call.
+        db = SessionLocal()
+        try:
+            # Idempotency: recovery may re-dispatch a job left 'running' by a crash. If the
+            # call was already analysed, don't redo the paid transcribe+analysis.
+            if db.query(LeadAnalysis).filter(LeadAnalysis.call_id == call_id,
+                                             LeadAnalysis.status == "completed").first():
+                _set_job(call_id, stage="done", status="done")
+                return
+            call = db.query(AudioCall).filter(AudioCall.call_id == call_id).first()
+            if not call:
+                logger.error(f"Upload orchestrator: call {call_id} vanished")
+                return
+            org_id = call.org_id
+        finally:
+            db.close()
 
         # Supabase-stored audio: the job row holds the durable `supabase://` reference (not a
         # temp path, which wouldn't survive a crash/restart), so resolve a fresh local copy here
         # on every invocation — covers both the first run and any later crash-recovery re-dispatch.
-        # Keep `audio_path` itself as the durable reference for _set_job bookkeeping below; only
-        # `local_audio_path` (used for the actual transcribe call) points at the temp file.
+        # No DB session held for this network round-trip.
         local_audio_path = audio_path
+        # Set only when local_audio_path is a freshly-downloaded scratch copy
+        # (never the durable local-storage path) — see get_audio_file_path's
+        # own docstring: "Callers own cleanup of the returned temp file." This
+        # was never followed, so every crash-recovery re-resolution of a
+        # `supabase://` reference (and every ordinary run in Supabase storage
+        # mode) leaked one more temp file — worst for a job that keeps
+        # failing and retrying, since it leaks on every attempt.
+        is_temp_download = False
         if audio_path and audio_path.startswith("supabase://"):
             from app.utils.s3 import get_storage_manager
-            local_audio_path = get_storage_manager().get_audio_file_path(call_id)
+            # get_audio_file_path is a blocking Supabase SDK call (list +
+            # download) with no timeout of its own — a hung/slow Storage
+            # response used to block this whole background thread (and, via
+            # the DB-session-lifetime fix above, would otherwise have blocked
+            # nothing extra now, but still held up this call's own progress)
+            # indefinitely instead of failing into a retryable state. Bound it
+            # with a worker thread instead: Python can't forcibly cancel a
+            # blocking call, so on timeout we just stop waiting for it — the
+            # orphaned thread finishes (or errors) on its own in the background.
+            resolver = ThreadPoolExecutor(max_workers=1)
+            try:
+                local_audio_path = resolver.submit(
+                    get_storage_manager().get_audio_file_path, call_id
+                ).result(timeout=_SUPABASE_RESOLVE_TIMEOUT_SECONDS)
+            except FutureTimeoutError:
+                logger.error(
+                    f"Upload {call_id}: Supabase Storage resolution timed out after "
+                    f"{_SUPABASE_RESOLVE_TIMEOUT_SECONDS}s"
+                )
+                local_audio_path = None
+            finally:
+                resolver.shutdown(wait=False)
+            is_temp_download = bool(local_audio_path)
             if not local_audio_path:
                 logger.error(f"Upload {call_id}: could not resolve audio from Supabase Storage")
-                _set_job(db, call_id, stage="failed", status="failed",
+                _set_job(call_id, stage="failed", status="failed",
                          error="Could not resolve audio from Supabase Storage")
                 return
 
-        _set_job(db, call_id, stage="transcribe", status="running", inc_attempt=True)
-        # ---- 1. Transcribe (auto-detect language so Sarvam swap-in works later) ----
-        # Retry a transient STT failure (Sarvam 5xx surfaces as turns=[] + an error
-        # string) a couple times with backoff before giving up — a network blip
-        # shouldn't cost the whole recording its analysis. A genuinely silent/empty
-        # recording returns no error, so it isn't needlessly retried.
-        import time as _time
-        result = transcribe_audio(local_audio_path, language=None)
-        for _attempt in range(2):
-            if result.get("turns") or not result.get("error"):
-                break
-            logger.warning(f"Upload {call_id}: transient STT failure "
-                           f"(attempt {_attempt + 1}): {str(result.get('error'))[:120]} — retrying")
-            _time.sleep(2.0 * (_attempt + 1))
+        _set_job(call_id, stage="transcribe", status="running", inc_attempt=True)
+
+        try:
+            # ---- 1. Transcribe (auto-detect language so Sarvam swap-in works later) ----
+            # Retry a transient STT failure (Sarvam 5xx surfaces as turns=[] + an error
+            # string) a couple times with backoff before giving up — a network blip
+            # shouldn't cost the whole recording its analysis. A genuinely silent/empty
+            # recording returns no error, so it isn't needlessly retried.
+            # No DB session held across this — it's the slow, network-bound part.
+            import time as _time
             result = transcribe_audio(local_audio_path, language=None)
-        call = db.query(AudioCall).filter(AudioCall.call_id == call_id).first()
-        if not call:
-            logger.error(f"Upload orchestrator: call {call_id} vanished")
-            return
+            for _attempt in range(2):
+                if result.get("turns") or not result.get("error"):
+                    break
+                logger.warning(f"Upload {call_id}: transient STT failure "
+                               f"(attempt {_attempt + 1}): {str(result.get('error'))[:120]} — retrying")
+                _time.sleep(2.0 * (_attempt + 1))
+                result = transcribe_audio(local_audio_path, language=None)
+        finally:
+            if is_temp_download and local_audio_path:
+                try:
+                    os.unlink(local_audio_path)
+                except OSError as e:
+                    logger.warning(f"Upload {call_id}: could not remove temp audio download: {e}")
+
         turns = result.get("turns", [])
-        call.transcript = {
+        transcript_payload = {
             "turns": turns,
             "full_text": result.get("full_text", ""),
             "language": result.get("language", "en"),
@@ -2385,7 +2774,18 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
             "role_mapping": result.get("role_mapping", "semantic_v1"),
             **({"error": result["error"]} if result.get("error") else {}),
         }
-        db.commit()
+
+        # ---- Persist the transcript, short session ----
+        db = SessionLocal()
+        try:
+            call = db.query(AudioCall).filter(AudioCall.call_id == call_id).first()
+            if not call:
+                logger.error(f"Upload orchestrator: call {call_id} vanished")
+                return
+            call.transcript = transcript_payload
+            db.commit()
+        finally:
+            db.close()
 
         # Guard: if transcription produced nothing, stop here — don't fake-analyse
         # an empty transcript into a misleading "Junk". The stepper will show the
@@ -2393,24 +2793,31 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
         if not turns:
             logger.error(f"Upload {call_id}: transcription produced 0 turns "
                          f"(error={result.get('error')}) — skipping analysis")
-            _set_job(db, call_id, stage="transcribe", status="failed",
-                     error=f"transcription failed: {result.get('error')}")
+            _set_job(call_id, stage="transcribe", status="failed",
+                     error=f"transcription failed: {result.get('error') or 'no speech was detected in this recording'}")
             return
         logger.info(f"Upload {call_id}: transcribed {len(turns)} turns (lang={result.get('language')})")
 
-        # ---- 2. Lead analysis (upsert LeadAnalysis) ----
-        rec = db.query(LeadAnalysis).filter(LeadAnalysis.call_id == call_id).first()
-        if not rec:
-            rec = LeadAnalysis(id=str(_uuid.uuid4()), call_id=call_id, org_id=call.org_id)
-            db.add(rec)
-        elif not rec.org_id:
-            rec.org_id = call.org_id
-        rec.status = "processing"
-        db.commit()
-        _set_job(db, call_id, stage="analyse", status="running")
+        # ---- 2. Prep the LeadAnalysis row + load org context, short session ----
+        db = SessionLocal()
+        try:
+            rec = db.query(LeadAnalysis).filter(LeadAnalysis.call_id == call_id).first()
+            if not rec:
+                rec = LeadAnalysis(id=str(_uuid.uuid4()), call_id=call_id, org_id=org_id)
+                db.add(rec)
+            elif not rec.org_id:
+                rec.org_id = org_id
+            rec.status = "processing"
+            db.commit()
+            org_context = _org_context(db, org_id)
+        finally:
+            db.close()
 
-        org_context = _org_context(db, call.org_id)
-        analysis = analyze_call(call.transcript, org_context)
+        _set_job(call_id, stage="analyse", status="running")
+
+        # No DB session held across analysis — map-reduce LLM calls that can
+        # each take from seconds to several minutes on a long/escalating call.
+        analysis = analyze_call(transcript_payload, org_context)
         analysis_failed = not analysis
         if analysis_failed:
             # Persist a fully-shaped, all-zero analysis (not NULL fields) so the
@@ -2421,37 +2828,51 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
             analysis = empty_analysis("Automatic analysis failed — tap retry to re-run")
             logger.error(f"Upload {call_id}: analysis failed — persisting zeroed debrief")
 
-        rec.bant_score = analysis.get("bant_score")
-        rec.bant_breakdown = analysis.get("bant_breakdown")
-        rec.lead_verdict = analysis.get("lead_verdict")
-        rec.lead_verdict_reason = analysis.get("lead_verdict_reason")
-        rec.relevance_reason = analysis.get("relevance_reason")
-        rec.sentiment_arc = analysis.get("sentiment_arc")
-        rec.intent_tags = analysis.get("intent_tags")
-        rec.entities = analysis.get("entities")
-        rec.call_summary = analysis.get("call_summary")
-        rec.key_points = analysis.get("key_points")
-        rec.next_steps = analysis.get("next_steps")
-        rec.next_action = analysis.get("next_action")
-        rec.agent_debrief = analysis.get("agent_debrief")
-        if analysis_failed:
-            # Fields above are the zeroed placeholder — keep the row terminal-with-data
-            # so /score renders greyed bars, but flag it failed so the app shows retry
-            # and startup recovery can re-attempt it (idempotent guard at top re-runs it).
-            rec.status = "failed"
-            rec.error = "Automatic analysis failed"
-            db.commit()
+        # ---- Persist the analysis, short session ----
+        db = SessionLocal()
+        try:
+            rec = db.query(LeadAnalysis).filter(LeadAnalysis.call_id == call_id).first()
+            if not rec:
+                rec = LeadAnalysis(id=str(_uuid.uuid4()), call_id=call_id, org_id=org_id)
+                db.add(rec)
+            rec.bant_score = analysis.get("bant_score")
+            rec.bant_breakdown = analysis.get("bant_breakdown")
+            rec.lead_verdict = analysis.get("lead_verdict")
+            rec.lead_verdict_reason = analysis.get("lead_verdict_reason")
+            rec.relevance_reason = analysis.get("relevance_reason")
+            rec.sentiment_arc = analysis.get("sentiment_arc")
+            rec.intent_tags = analysis.get("intent_tags")
+            rec.entities = analysis.get("entities")
+            rec.call_summary = analysis.get("call_summary")
+            rec.key_points = analysis.get("key_points")
+            rec.next_steps = analysis.get("next_steps")
+            rec.next_action = analysis.get("next_action")
+            rec.agent_debrief = analysis.get("agent_debrief")
+            if analysis_failed:
+                # Fields above are the zeroed placeholder — keep the row terminal-with-data
+                # so /score renders greyed bars, but flag it failed so the app shows retry
+                # and startup recovery can re-attempt it (idempotent guard at top re-runs it).
+                rec.status = "failed"
+                rec.error = "Automatic analysis failed"
+                db.commit()
+                analyse_failed_committed = True
+            else:
+                rec.status = "completed" if analysis.get("is_relevant", True) else "not_relevant"
+                rec.error = None
+                db.commit()
+                logger.info(f"Upload {call_id}: analysed -> {rec.lead_verdict} (bant {rec.bant_score}, "
+                            f"relevant={analysis.get('is_relevant', True)})")
+                analyse_failed_committed = False
+        finally:
+            db.close()
+
+        if analyse_failed_committed:
             # analyze_call swallows the provider exception and returns None; the real
             # cause (e.g. an LLM 429 / depleted credits) is in the server log at
             # ERROR level. Point future debugging there instead of a bare "None".
-            _set_job(db, call_id, stage="analyse", status="failed",
+            _set_job(call_id, stage="analyse", status="failed",
                      error="Analyzer returned None (see logs: reasoning-provider call failed)")
             return
-        rec.status = "completed" if analysis.get("is_relevant", True) else "not_relevant"
-        rec.error = None
-        db.commit()
-        logger.info(f"Upload {call_id}: analysed -> {rec.lead_verdict} (bant {rec.bant_score}, "
-                    f"relevant={analysis.get('is_relevant', True)})")
 
         # ---- 3. Mark done now — the client's poll loop already treats analysis
         # completion (LeadAnalysis.status), not a "memory"/"done" job stage, as
@@ -2460,17 +2881,14 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
         # not something this call's own analysis waits on — run it off-thread so it
         # doesn't hold a worker (and this call's perceived latency) for the extra
         # 60-90s an LLM-based rebuild can take.
-        _set_job(db, call_id, stage="done", status="done", error=None)
-        org_id = call.org_id
+        _set_job(call_id, stage="done", status="done", error=None)
         threading.Thread(
             target=_rebuild_memory_async, args=(call_id, org_id), daemon=True
         ).start()
 
     except Exception as e:
         logger.error(f"Upload orchestrator failed for {call_id}: {e}", exc_info=True)
-        _set_job(db, call_id, stage="failed", status="failed", error=str(e)[:500])
-    finally:
-        db.close()
+        _set_job(call_id, stage="failed", status="failed", error=str(e)[:500])
 
 
 def recover_stuck_jobs() -> int:
@@ -2479,17 +2897,17 @@ def recover_stuck_jobs() -> int:
     crash/restart/deploy (under its retry cap). This is what makes the local pipeline
     durable without losing calls. On AWS, a worker consumes this same table instead.
 
-    Recovery dispatches onto a daemon `threading.Thread` (see below) — if ANOTHER
-    restart/reload happens while that thread is still mid-flight (e.g. `uvicorn --reload`
-    picking up a file edit during active local development), the thread is killed
-    outright with no chance to run its own except/finally cleanup, leaving the row
-    frozen at stage=transcribe/status=running forever. Once `attempts` hits
+    Recovery dispatches onto the bounded `_recovery_executor` (see module
+    constants above) — if ANOTHER restart/reload happens while a job is still
+    mid-flight (e.g. `uvicorn --reload` picking up a file edit during active
+    local development), the worker thread is killed outright with no chance
+    to run its own except/finally cleanup, leaving the row frozen at
+    stage=transcribe/status=running forever. Once `attempts` hits
     `max_attempts` this function stops retrying it (by design, to cap retries) but
     previously never gave it a terminal status either — it just sat at "running"
     indefinitely, looking like a permanent hang to anyone polling /processing-status.
     The block below closes that gap by explicitly failing exhausted jobs first.
     """
-    import threading
     from app.database import SessionLocal
     from app.models import ProcessingJob
 
@@ -2519,7 +2937,11 @@ def recover_stuck_jobs() -> int:
 
     for call_id, audio_path in jobs:
         logger.info(f"Recovering stuck pipeline job: {call_id}")
-        threading.Thread(target=_process_uploaded_recording, args=(call_id, audio_path), daemon=True).start()
+        # Submitting to the bounded _recovery_executor (rather than a raw
+        # `threading.Thread` per job) caps how many of these run at once —
+        # see _RECOVERY_MAX_CONCURRENT — without blocking this function's
+        # own return while jobs are still queued/running.
+        _recovery_executor.submit(_process_uploaded_recording, call_id, audio_path)
     return len(jobs)
 
 
@@ -2550,6 +2972,7 @@ async def upload_recording(
     source: Optional[str] = Form(None),
     call_date: Optional[str] = Form(None),
     contact_key_override: Optional[str] = Form(None),
+    capture_source: Optional[str] = Form(None),
     db: Session = Depends(get_db),
     current_user=Depends(_get_current_user),
 ):
@@ -2577,7 +3000,7 @@ async def upload_recording(
     """
     import hashlib
     import uuid as _uuid
-    from app.models import Lead
+    from app.models import Lead, ProcessingJob
     from sqlalchemy.exc import IntegrityError
     from app.utils.s3 import get_storage_manager
     from app.utils.memory_bubble import slugify_contact, normalize_phone
@@ -2588,6 +3011,18 @@ async def upload_recording(
     telecaller_id = current_user.id
 
     file_bytes = await _read_upload_capped(file)
+
+    # A 0-byte upload (client crash mid-write, a picker returning an empty
+    # file) used to sail through: it hashes and stores fine, then fails only
+    # deep inside transcription — and every SUBSEQUENT 0-byte upload from the
+    # same org silently "deduplicates" against it via content_hash forever
+    # (sha256(b"") is a fixed, well-known digest), permanently masking a
+    # client-side recording bug instead of ever surfacing an error again.
+    if not file_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded recording is empty.",
+        )
 
     # Reject an unsupported format up front instead of letting it run the full
     # storage -> transcription pipeline only to die deep inside as an opaque
@@ -2600,6 +3035,16 @@ async def upload_recording(
                 f"Unsupported recording format '.{upload_ext}'. Expected one "
                 f"of: {', '.join(sorted(_ALLOWED_UPLOAD_EXTENSIONS))}."
             ),
+        )
+
+    # A file with an audio extension but a body that isn't actually that
+    # format (e.g. a screenshot renamed to "recording.mp3") used to sail
+    # through the extension check above and fail only deep inside the
+    # transcription job, minutes later.
+    if upload_ext and not _looks_like_audio(file_bytes, upload_ext):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"This file doesn't look like a valid .{upload_ext} recording.",
         )
 
     content_hash = hashlib.sha256(file_bytes).hexdigest()
@@ -2616,13 +3061,25 @@ async def upload_recording(
     if existing:
         logger.info(f"Duplicate upload detected (hash={content_hash[:12]}...) — "
                      f"returning existing call {existing.call_id} instead of re-processing")
+        existing_job = (
+            db.query(ProcessingJob)
+            .filter(ProcessingJob.call_id == existing.call_id)
+            .order_by(ProcessingJob.created_at.desc())
+            .first()
+        )
+        if existing_job and existing_job.status == "done":
+            response_status, message = "done", "Duplicate of an already-processed recording."
+        elif existing_job and existing_job.status == "failed":
+            response_status, message = "failed", "Duplicate of a recording whose processing previously failed."
+        else:
+            response_status, message = "processing", "Duplicate of a recently-uploaded recording — already being processed."
         return {
             "call_id": existing.call_id,
-            "status": "processing",
+            "status": response_status,
             "name": name,
             "phone": phone,
             "source": source,
-            "message": "Duplicate of a recently-uploaded recording — already being processed.",
+            "message": message,
         }
 
     # Build a stable, readable call_id (mirrors import_audio convention). When
@@ -2650,7 +3107,18 @@ async def upload_recording(
     # Upsert a Lead row so this contact shows in the inbox with its details.
     # Org-scoped: contact_key is only unique per-org (see uq_leads_org_contact_key),
     # so an unscoped lookup here could match — or fail to match — another org's lead.
-    lead = db.query(Lead).filter(Lead.contact_key == slug, Lead.org_id == org_id).first()
+    # Archived leads are included in this lookup (unlike everywhere else — see
+    # app/database.py). The (org_id, contact_key) unique constraint still
+    # covers an archived row, so skipping it here would take the INSERT branch
+    # below, hit that constraint, and fail the upload with a 500 for a contact
+    # the founder merely archived. Reviving it is also the right outcome on its
+    # own terms: a real call just happened with this person.
+    lead = (
+        db.query(Lead)
+        .execution_options(**{INCLUDE_ARCHIVED_LEADS: True})
+        .filter(Lead.contact_key == slug, Lead.org_id == org_id)
+        .first()
+    )
     # A cached contact_key_override can go stale (the lead was merged, renamed,
     # or deleted since the client last fetched it). Blindly creating a new Lead
     # under that stale key would spawn an orphan disconnected from the
@@ -2662,6 +3130,7 @@ async def upload_recording(
         if phone_slug and phone_slug != slug:
             phone_lead = (
                 db.query(Lead)
+                .execution_options(**{INCLUDE_ARCHIVED_LEADS: True})
                 .filter(Lead.contact_key == phone_slug, Lead.org_id == org_id)
                 .first()
             )
@@ -2683,13 +3152,28 @@ async def upload_recording(
             else _pick_telecaller_for_assignment(db, org_id)
         )
         lead = Lead(id=str(_uuid.uuid4()), contact_key=slug, name=name, phone=phone,
-                    source=source, status="contacted", org_id=org_id, assigned_to=assigned_to)
+                    source=source, status="contacted", org_id=org_id, assigned_to=assigned_to,
+                    # Provenance: an auto-captured recording is how most leads
+                    # actually enter the system, so "added by" has to be
+                    # answerable here too, not only on the Save Lead form.
+                    created_by=current_user.id, created_by_role=current_user.role)
         db.add(lead)
     else:
         lead.phone = phone or lead.phone
         lead.source = source or lead.source
         lead.status = "contacted"
         lead.org_id = lead.org_id or org_id
+        if lead.deleted_at is not None:
+            # Archived, but a call just happened with this person — bring the
+            # lead back rather than log the call against something invisible.
+            # Provenance is left untouched: whoever originally added the lead
+            # still added it; an inbound call isn't an "add" event.
+            logger.info(
+                "lead.revived_by_call id=%s org_id=%s call_by=%s",
+                lead.id, org_id, current_user.id,
+            )
+            lead.deleted_at = None
+            lead.deleted_by = None
         if lead.assigned_to is None:
             lead.assigned_to = (
                 telecaller_id
@@ -2733,9 +3217,46 @@ async def upload_recording(
             transcript={"turns": []},
             audio_file_url=audio_url,
             content_hash=content_hash,
+            capture_source=(
+                capture_source if capture_source in _CAPTURE_SOURCES else None
+            ),
         )
         db.add(call)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # Two near-simultaneous uploads of the identical file both passed the
+            # "no existing hash" check above and both reached this INSERT — the
+            # `uq_audio_calls_org_content_hash` constraint catches what that
+            # check's own race window couldn't. Same shape as the Lead race
+            # handled just above: rollback, re-query the row that won, and
+            # return its call_id instead of dispatching a second paid
+            # transcribe+analyse pipeline run for the same recording. (The
+            # audio bytes this request already wrote to storage under the
+            # losing call_id are an orphaned object now — a minor storage-cost
+            # cleanup, not a correctness issue.)
+            db.rollback()
+            winner = (
+                db.query(AudioCall)
+                .filter(AudioCall.org_id == org_id, AudioCall.content_hash == content_hash)
+                .order_by(AudioCall.created_at.desc())
+                .first()
+            )
+            if winner is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Could not save the recording due to a data integrity error.",
+                )
+            logger.info(f"Duplicate upload race detected (hash={content_hash[:12]}...) — "
+                        f"returning existing call {winner.call_id} instead of re-processing")
+            return {
+                "call_id": winner.call_id,
+                "status": "processing",
+                "name": name,
+                "phone": phone,
+                "source": source,
+                "message": "Duplicate of a recently-uploaded recording — already being processed.",
+            }
 
         # Resolve the path for transcription. For Supabase, the just-uploaded temp file
         # (tmp.name) is already local — use it directly for THIS run instead of round-tripping
@@ -2749,7 +3270,7 @@ async def upload_recording(
         else:
             stored_path = manager.get_audio_file_path(call_id) or tmp.name
             recovery_path = stored_path
-        _set_job(db, call_id, stage="queued", status="queued", audio_path=recovery_path)
+        _set_job(call_id, stage="queued", status="queued", audio_path=recovery_path)
         background_tasks.add_task(_process_uploaded_recording, call_id, stored_path)
 
         return {

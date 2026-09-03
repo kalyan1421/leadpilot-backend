@@ -18,6 +18,7 @@ class AudioCallResponse(BaseModel):
     transcript: Dict[str, Any]
     audio_file_url: str
     processed_data: Optional[Dict[str, Any]] = None
+    capture_source: Optional[str] = None
     created_at: int  # Epoch timestamp in seconds
     updated_at: int  # Epoch timestamp in seconds
 

@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
+from app.utils.gemini import GeminiTruncatedError
 from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 _MAP_WORKERS = 4  # bounded concurrency for per-chunk map calls on long transcripts
@@ -54,6 +55,16 @@ _CHUNK_OVERLAP = 4
 _VERDICTS = ["Hot", "Warm", "Cold", "Junk"]
 _TONES = ["positive", "neutral", "negative", "mixed"]
 _ACTION_TYPES = ["send_whatsapp", "send_sms", "send_email", "schedule_callback", "schedule_visit", "note"]
+
+
+def _valid_or_log(value: Any, allowed: List[str], field: str, default: str) -> str:
+    """Same silent-downgrade guard as `lead_verdict` above, for any other
+    enum-constrained field: a value outside `allowed` means the provider
+    broke the forced-tool-call schema, not that the model "chose" `default`.
+    """
+    if value is not None and value not in allowed:
+        logger.warning(f"Lead analysis: unexpected {field} {value!r} — defaulting to {default!r}")
+    return value if value in allowed else default
 
 _ACTION_LABELS = {
     "send_whatsapp": "Send now", "send_sms": "Send now", "send_email": "Send now",
@@ -260,12 +271,22 @@ class LeadAnalyzer:
         turns = self._turns(transcript)
         if not turns:
             return self._empty_result()
+        if not any(t.get("role") == "USER" for t in turns):
+            # An all-AGENT transcript (voicemail/no-answer, or a diarization/
+            # role-classification failure that mapped every turn to AGENT —
+            # see sarvam.py's single-speaker and first-speaker-fallback paths)
+            # has no lead speech to ground BANT/need/budget judgments in.
+            # Running the full scoring schema against it doesn't fail loudly;
+            # it produces plausible-looking numbers the model has to invent
+            # from nothing. A distinct, honest result beats a fabricated one.
+            return self._empty_result("The lead never spoke on this call — nothing to score.")
+        quality = transcript.get("quality")
         try:
             chunks = _chunk(turns, _CHUNK_TURNS, _CHUNK_OVERLAP)
 
             def _score() -> Dict[str, Any]:
                 if len(chunks) == 1:
-                    return self._call(self._score_messages(self._numbered(turns), org_context), _SCORING_SCHEMA, "record_analysis")
+                    return self._call(self._score_messages(self._numbered(turns), org_context, quality), _SCORING_SCHEMA, "record_analysis")
                 logger.info(f"Lead analysis: long call → map-reduce over {len(chunks)} chunks")
                 def _digest(c):
                     try:
@@ -276,7 +297,26 @@ class LeadAnalyzer:
                         return {}
                 with ThreadPoolExecutor(max_workers=_MAP_WORKERS) as ex:
                     digests = list(ex.map(_digest, chunks))
-                return self._call(self._reduce_messages(digests, org_context), _SCORING_SCHEMA, "record_analysis")
+                failed_count = sum(1 for d in digests if not d)
+                if failed_count:
+                    # Each failure is already logged individually above; this
+                    # is the aggregate signal — "3 of 5 segments failed" is
+                    # what actually tells you the reduce step is scoring off
+                    # a badly-degraded picture of the call, which a single
+                    # buried warning line per chunk doesn't communicate.
+                    logger.warning(
+                        f"Lead analysis: {failed_count}/{len(digests)} segment digests "
+                        "failed — reduce step will score from a partial picture of the call"
+                    )
+                # Scale with digest count like _sentiment already scales with
+                # turn count (line ~368) — the reduce prompt concatenates one
+                # block per digest, so a call with many segments starts with
+                # a larger prompt than _BASE_MAX_TOKENS was sized for, making
+                # it more likely to truncate on the very first attempt purely
+                # from segment count rather than genuine reasoning length.
+                reduce_budget = max(_BASE_MAX_TOKENS, len(digests) * 500)
+                return self._call(self._reduce_messages(digests, org_context, quality), _SCORING_SCHEMA,
+                                  "record_analysis", max_tokens=reduce_budget)
 
             # Sentiment is computed straight from `chunks` — it doesn't depend on
             # scoring/digests at all, so run it concurrently with _score() instead
@@ -290,6 +330,32 @@ class LeadAnalyzer:
                 arc, intent = sentiment_future.result()
 
             result = self._assemble(scoring, arc, intent, turns)
+            # Both caveats below piggyback on relevance_reason, the one field
+            # that already renders on the mobile Score tab ("Relevance note:
+            # ..."), rather than adding a new field that would need a mobile
+            # change to ever be seen. Neither overrides a real answer from
+            # the model — they only fill a gap the model had no way to fill.
+            caveats = []
+            if not org_context:
+                # _SCORING_SYS explicitly tells the model to always set
+                # is_relevant=true with no org context — it has no basis to
+                # judge otherwise. That's the right default (guessing without
+                # grounding risks false-negative-ing a real lead), but it was
+                # previously silent: a genuine wrong-number/spam call got
+                # scored and marked "completed" exactly like a real lead, with
+                # nothing distinguishing "the AI checked and it's relevant"
+                # from "relevance was never checked at all".
+                caveats.append(
+                    "No organisation knowledge base configured — every call "
+                    "is scored without a relevance check."
+                )
+            if quality == "low":
+                caveats.append(
+                    "This transcript was flagged low-confidence by speech-to-text "
+                    "(very short/sparse) — scores may be less reliable than usual."
+                )
+            if caveats and not result.get("relevance_reason"):
+                result["relevance_reason"] = " ".join(caveats)
             logger.info(f"Lead analysis ok: verdict={result['lead_verdict']} bant={result['bant_score']} "
                         f"agent={result['agent_debrief']['total_score']} arc={len(arc)}")
             return result
@@ -311,13 +377,15 @@ class LeadAnalyzer:
                                           model=self.model, max_tokens=budget)
                 return sarvam_extract(messages, schema=schema, tool_name=tool,
                                       model=self.model, max_tokens=budget)
-            except SarvamTruncatedError as e:
+            except (SarvamTruncatedError, GeminiTruncatedError) as e:
                 # The model spent the entire budget on hidden reasoning and never
                 # reached the tool call. Not transient: re-issuing the identical
                 # request can only truncate identically, which is what used to
                 # happen — three attempts, three truncations, analysis returns
                 # None and the call is marked failed. Escalate and retry at once;
-                # nothing upstream needs time to recover.
+                # nothing upstream needs time to recover. Applies equally to
+                # Gemini — it used to fall into the generic branch below and get
+                # 3 identical-budget retries guaranteed to fail identically.
                 last = e
                 budget *= _TOKEN_ESCALATION
                 logger.warning(f"{tool} attempt {attempt + 1} truncated at "
@@ -350,16 +418,37 @@ class LeadAnalyzer:
 
         arc: List[Dict[str, Any]] = []
         intent: List[Dict[str, Any]] = []
-        seen = set()
-        for out in outs:
+        seen_arc = set()
+        seen_intent = set()
+        missing_turns: List[int] = []
+        for chunk, out in zip(chunks, outs):
             if not out:
+                # This chunk's turn range has NO sentiment/intent coverage at
+                # all — previously silent (just `continue`), indistinguishable
+                # from those turns genuinely having nothing notable to report.
+                missing_turns.extend(
+                    range(chunk["start"], chunk["start"] + len(chunk["turns"]))
+                )
                 continue
             for item in (out.get("arc") or []):
                 t = item.get("turn")
-                if type(t) is int and t not in seen:  # overlap dedup; exclude bool
-                    seen.add(t)
+                if type(t) is int and t not in seen_arc:  # overlap dedup; exclude bool
+                    seen_arc.add(t)
                     arc.append(item)
-            intent.extend(out.get("intent") or [])
+            # Same overlap-dedup as `arc` above — chunks share _CHUNK_OVERLAP
+            # turns with their neighbour, so without this the same turn's
+            # intent tag was appended twice (once per chunk that saw it).
+            for item in (out.get("intent") or []):
+                t = item.get("turn")
+                key = (t, item.get("role"))
+                if type(t) is int and key not in seen_intent:
+                    seen_intent.add(key)
+                    intent.append(item)
+        if missing_turns:
+            logger.warning(
+                f"Sentiment analysis incomplete: no coverage for {len(missing_turns)} "
+                f"turn(s) (chunk(s) failed after retries) — turns {missing_turns}"
+            )
         arc.sort(key=lambda x: x.get("turn", 0))
         return arc, intent
 
@@ -394,26 +483,60 @@ class LeadAnalyzer:
             f"USPs: {usps}\n"
         )
 
-    def _score_messages(self, text: str, org_context: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
-        return [{"role": "system", "content": _SCORING_SYS + self._org_context_block(org_context)},
+    @staticmethod
+    def _quality_block(quality: Optional[str]) -> str:
+        """Sarvam's own heuristic STT confidence flag (sarvam.py's
+        quality = "failed"/"low"/"ok", set from turn count + word count) was
+        computed and stored but never read again — a transcript already
+        flagged low-confidence at the STT stage was scored with exactly the
+        same trust as a clean one. This tells the model to factor that in
+        directly (favour "not stated" over a confident-sounding guess) rather
+        than silently produce a normal-looking score from shaky input."""
+        if quality != "low":
+            return ""
+        return (
+            "\n\nTRANSCRIPT QUALITY WARNING: this transcript was flagged low-confidence "
+            "by speech-to-text (very short and/or sparse). Entities/scores you can't "
+            "clearly support from the actual text should lean toward 'not stated' or a "
+            "lower score rather than a confident guess."
+        )
+
+    def _score_messages(
+        self, text: str, org_context: Optional[Dict[str, Any]] = None,
+        quality: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        return [{"role": "system", "content": _SCORING_SYS + self._org_context_block(org_context)
+                  + self._quality_block(quality)},
                 {"role": "user", "content": f"TRANSCRIPT:\n{text}"}]
 
     def _digest_messages(self, text: str) -> List[Dict[str, str]]:
         return [{"role": "system", "content": _DIGEST_SYS},
                 {"role": "user", "content": f"CALL SEGMENT:\n{text}"}]
 
-    def _reduce_messages(self, digests: List[Dict[str, Any]], org_context: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+    def _reduce_messages(
+        self, digests: List[Dict[str, Any]], org_context: Optional[Dict[str, Any]] = None,
+        quality: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
         digests = [d if isinstance(d, dict) else {} for d in digests]  # tolerate bad map output
+        # `d.get(field)` alone rendered a missing field as the literal string
+        # "None" in the prompt (e.g. "budget=None") — text the reduce-step
+        # model could read as an actually-stated value ("the customer's
+        # budget is None") rather than "this wasn't captured for this
+        # segment". "not stated" matches the wording _SCORING_SYS already
+        # uses elsewhere for a genuinely unknown entity.
+        def _f(v):
+            return v if v not in (None, "") else "not stated"
         block = "\n\n".join(
-            f"--- SEGMENT {i + 1} ---\nsummary: {d.get('summary')}\n"
+            f"--- SEGMENT {i + 1} ---\nsummary: {_f(d.get('summary'))}\n"
             f"signals: {', '.join(d.get('signals') or [])}\n"
             f"objections: {', '.join(d.get('objections') or [])}\n"
             f"commitments: {', '.join(d.get('commitments') or [])}\n"
-            f"budget={d.get('budget')} authority={d.get('authority')} need={d.get('need')} "
-            f"timeline={d.get('timeline')} location={d.get('location')} product={d.get('product_interest')}"
+            f"budget={_f(d.get('budget'))} authority={_f(d.get('authority'))} need={_f(d.get('need'))} "
+            f"timeline={_f(d.get('timeline'))} location={_f(d.get('location'))} product={_f(d.get('product_interest'))}"
             for i, d in enumerate(digests)
         )
-        return [{"role": "system", "content": _SCORING_SYS + self._org_context_block(org_context)},
+        return [{"role": "system", "content": _SCORING_SYS + self._org_context_block(org_context)
+                  + self._quality_block(quality)},
                 {"role": "user", "content": "The call was long; here are ordered segment digests. "
                                             f"Score the WHOLE call from them:\n\n{block}"}]
 
@@ -467,12 +590,21 @@ class LeadAnalyzer:
         next_steps = []
         for i, ns in enumerate(s.get("next_steps") or [], 1):
             if not isinstance(ns, dict) or not ns.get("text"):
+                logger.warning(f"Lead analysis: dropping malformed next_steps entry {ns!r}")
                 continue
-            at = ns.get("action_type") if ns.get("action_type") in _ACTION_TYPES else "note"
+            at = _valid_or_log(ns.get("action_type"), _ACTION_TYPES, "next_steps.action_type", "note")
             next_steps.append({"step": len(next_steps) + 1, "text": ns["text"],
                                "action_type": at, "action_label": _ACTION_LABELS.get(at, "Note")})
 
-        verdict = s.get("lead_verdict") if s.get("lead_verdict") in _VERDICTS else "Cold"
+        raw_verdict = s.get("lead_verdict")
+        if raw_verdict is not None and raw_verdict not in _VERDICTS:
+            # The schema constrains this to an enum via forced tool-calling —
+            # a value outside it means the provider broke that contract, not
+            # that the model "chose" Cold. Silently downgrading with no trace
+            # made a real contract violation indistinguishable from an
+            # honestly-scored Cold lead.
+            logger.warning(f"Lead analysis: unexpected lead_verdict {raw_verdict!r} — defaulting to Cold")
+        verdict = raw_verdict if raw_verdict in _VERDICTS else "Cold"
 
         return {
             "sentiment_arc": [self._norm_arc(a) for a in arc],
@@ -491,7 +623,7 @@ class LeadAnalyzer:
                 "headline": s.get("headline") or "", "key_moments": s.get("key_moments") or [],
                 "objections_raised": s.get("objections_raised") or [],
                 "commitments_made": s.get("commitments_made") or [],
-                "overall_tone": s.get("overall_tone") if s.get("overall_tone") in _TONES else "neutral",
+                "overall_tone": _valid_or_log(s.get("overall_tone"), _TONES, "overall_tone", "neutral"),
             },
             "key_points": s.get("key_points") or [],
             "next_steps": next_steps,
@@ -546,6 +678,12 @@ class LeadAnalyzer:
             step = entry.get("step")
             status = entry.get("status")
             if step not in cls._SCRIPT_STEPS or status not in cls._SCRIPT_STATUSES:
+                # Distinct from a step the model simply never mentioned (which
+                # legitimately defaults to "skipped" below) — this is an
+                # enum-constrained field the provider returned a value
+                # outside of, and the dropped entry then reads identically to
+                # a real "skipped", with nothing to tell the two apart later.
+                logger.warning(f"Lead analysis: dropping invalid script_compliance entry {entry!r}")
                 continue
             by_step[step] = {"step": step, "status": status, "note": entry.get("note") or ""}
         # Any step the model didn't return an entry for defaults to "skipped" —
@@ -607,12 +745,26 @@ class LeadAnalyzer:
         }
 
 
+_MAX_CHUNKS = 30  # see the widen-instead-of-drop comment below
+
+
 def _chunk(turns: List[Dict[str, Any]], size: int, overlap: int) -> List[Dict[str, Any]]:
     """Split turns into overlapping windows. Returns [{start: 1-based global index, turns: [...]}]."""
     if len(turns) <= size:
         return [{"start": 1, "turns": turns}]
-    out, i = [], 0
     step = max(1, size - overlap)
+    n_chunks = math.ceil(max(0, len(turns) - overlap) / step)
+    if n_chunks > _MAX_CHUNKS:
+        # An extremely long call (thousands of turns) would otherwise explode
+        # into hundreds of chunks — each its own digest + sentiment LLM call,
+        # unbounded latency/cost for a single analysis. Widen the window
+        # instead of capping chunk count outright and dropping trailing
+        # turns: every turn still gets covered, just in fewer, larger
+        # segments (each digest naturally summarizes more, same as it
+        # already does for any long chunk).
+        step = max(1, math.ceil(max(0, len(turns) - overlap) / _MAX_CHUNKS))
+        size = step + overlap
+    out, i = [], 0
     while i < len(turns):
         out.append({"start": i + 1, "turns": turns[i:i + size]})
         i += step

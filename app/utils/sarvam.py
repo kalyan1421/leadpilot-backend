@@ -108,6 +108,14 @@ def _is_rate_limit_error(e: Exception) -> bool:
     return any(x in msg for x in ("rate limit", "too many requests"))
 
 
+def _is_invalid_key_error(e: Exception) -> bool:
+    """401 — this specific key is bad (revoked/typo'd), not a quota/rate issue.
+    With a single configured key this is a config error worth failing loudly for,
+    but with several keys rotating in `_run_with_rotation`, one bad key must not
+    take down every request that happens to land on it — skip it and try the rest."""
+    return getattr(e, "status_code", None) == 401
+
+
 def _run_with_rotation(call: Callable[[Any], Any]) -> Any:
     """Run `call(client)`, rotating through all keys on quota/rate errors."""
     global _key_idx
@@ -132,7 +140,17 @@ def _run_with_rotation(call: Callable[[Any], Any]) -> Any:
                     if _key_idx % len(keys) == idx:  # only advance once per exhaustion
                         _key_idx = (idx + 1) % len(keys)
                 continue
+            if _is_invalid_key_error(e) and len(keys) > 1:
+                logger.error(f"Sarvam key #{idx + 1}/{len(keys)} rejected as invalid "
+                             f"({str(e)[:100]}); skipping to next key — this key needs "
+                             f"to be fixed or removed from SARVAM_API_KEYS")
+                with _lock:
+                    if _key_idx % len(keys) == idx:
+                        _key_idx = (idx + 1) % len(keys)
+                continue
             raise
+    if last_err is not None and _is_invalid_key_error(last_err):
+        raise RuntimeError(f"All {len(keys)} Sarvam keys are invalid. Last error: {last_err}")
     raise RuntimeError(f"All {len(keys)} Sarvam keys exhausted/limited. Last error: {last_err}")
 
 
@@ -230,7 +248,24 @@ def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
         if content:
             start, end = content.find("{"), content.rfind("}") + 1
             if start != -1 and end > start:
-                return json.loads(content[start:end])
+                try:
+                    parsed = json.loads(content[start:end])
+                except json.JSONDecodeError:
+                    # The FIRST '{' to LAST '}' span isn't guaranteed to be
+                    # valid JSON on its own — prose that mentions more than
+                    # one JSON-looking snippet (two separate examples, or a
+                    # brace pair quoted from the transcript being discussed)
+                    # produces a span that's neither one. This used to raise
+                    # a raw, uncaught JSONDecodeError here instead of falling
+                    # through to the same clear "no tool_call and no
+                    # parseable content" error truly empty content gets.
+                    parsed = None
+                # A dict is the only shape a real analysis answer can take;
+                # a span bounded by '{' and '}' can only parse to an object
+                # if it parses at all, so this is defensive rather than a
+                # case that's actually been observed.
+                if isinstance(parsed, dict):
+                    return parsed
         # No tool call AND no content almost always means the generation was cut off
         # at max_tokens before the model finished emitting tool arguments — the
         # reasoning tokens are spent first, so a budget that is merely "generous for
@@ -342,7 +377,9 @@ def _identify_roles(messages: List[Dict[str, str]], schema: Dict[str, Any]) -> O
     return None
 
 
-def _infer_agent_speaker(entries: List[Dict[str, Any]], speaker_ids: List[Any]) -> Any:
+def _infer_agent_speaker(
+    entries: List[Dict[str, Any]], speaker_ids: List[Any]
+) -> "tuple[Any, Optional[str]]":
     """Identify the telecaller by conversational role, never turn order.
 
     Call recordings can begin after the lead has already said hello, so "first
@@ -350,9 +387,16 @@ def _infer_agent_speaker(entries: List[Dict[str, Any]], speaker_ids: List[Any]) 
     provider supplies speaker separation but not business roles; this small
     constrained classification step maps those stable speaker IDs to the person
     representing the company.
+
+    Returns (agent_speaker_id, confidence). confidence is the classifier's own
+    "high"/"medium"/"low" self-rating (schema-required, but previously read
+    and then discarded — a "low" answer was persisted identically to a "high"
+    one, with nothing distinguishing a shaky guess from a confident one). None
+    for confidence means either there was only one speaker to begin with, or
+    classification didn't run/answer at all (caller falls back to turn order).
     """
     if len(speaker_ids) <= 1:
-        return speaker_ids[0] if speaker_ids else None
+        return (speaker_ids[0] if speaker_ids else None, None)
 
     labels = {sid: f"SPEAKER_{i + 1}" for i, sid in enumerate(speaker_ids)}
     label_to_id = {label: sid for sid, label in labels.items()}
@@ -406,11 +450,11 @@ def _infer_agent_speaker(entries: List[Dict[str, Any]], speaker_ids: List[Any]) 
         if result:
             inferred = label_to_id.get(result.get("agent_speaker"))
             if inferred is not None:
-                return inferred
+                return (inferred, result.get("confidence"))
     except Exception as exc:  # fail soft; STT must still be usable
         logger.warning("Speaker-role classification failed; using fallback: %s", exc)
 
-    return None
+    return (None, None)
 
 
 def reclassify_transcript_roles(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -434,7 +478,7 @@ def reclassify_transcript_roles(turns: List[Dict[str, Any]]) -> List[Dict[str, A
     if len(speaker_ids) < 2:
         return [dict(turn) for turn in turns]
 
-    agent_speaker = _infer_agent_speaker(entries, speaker_ids)
+    agent_speaker, _confidence = _infer_agent_speaker(entries, speaker_ids)
     if agent_speaker is None:
         raise RuntimeError("Speaker-role classifier returned no agent")
     repaired = []
@@ -460,8 +504,12 @@ def _parse_diarized(output_dir: str) -> Dict[str, Any]:
     if not files:
         return {"turns": [], "full_text": "", "language": "unknown", "quality": "failed", "error": "no Sarvam output json"}
 
-    with open(files[0], "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(files[0], "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        return {"turns": [], "full_text": "", "language": "unknown", "quality": "failed",
+                "error": f"corrupt Sarvam output json: {e}"}
 
     lang = (data.get("language_code") or "unknown").split("-")[0] or "unknown"
 
@@ -505,12 +553,20 @@ def _parse_diarized(output_dir: str) -> Dict[str, Any]:
             sid = e.get("speaker_id")
             if sid not in order:
                 order.append(sid)
-        agent_speaker = _infer_agent_speaker(entries, order)
+        agent_speaker, confidence = _infer_agent_speaker(entries, order)
         if agent_speaker is None:
             # Keep transcription available during a temporary classifier/API
             # outage, but do not mark this mapping as semantically verified.
             agent_speaker = order[0] if order else None
             role_mapping = "first_speaker_fallback_v1"
+        elif confidence == "low":
+            # The classifier answered but flagged its own guess as shaky —
+            # still very likely better than turn order, but shipping this
+            # identically to a confident mapping is exactly how a swapped
+            # AGENT/USER label goes unnoticed (it silently inverts scoring
+            # downstream). Distinguish it so callers can treat it with the
+            # same caution as the fallback case.
+            role_mapping = "semantic_v1_low_confidence"
         role_map = {sid: ("AGENT" if sid == agent_speaker else "USER") for sid in order}
         for e in entries:
             text = (e.get("transcript") or "").strip()

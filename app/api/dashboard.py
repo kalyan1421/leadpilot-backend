@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.api.attendance import IST, _today_ist
 from app.api.auth import get_current_user, require_role
-from app.database import get_db
+from app.database import INCLUDE_ARCHIVED_LEADS, get_db
 from app.models import Attendance, AudioCall, Lead, LeadAnalysis, LeadStageChange, Notification, Organization, User
 from app.utils.lead_intelligence import DEBRIEF_DIMENSIONS, averaged_debrief_dimensions, mmss_to_seconds
 from app.utils.lead_ids import lead_display_id
@@ -96,10 +96,14 @@ async def get_leads_board(
     now = datetime.now(timezone.utc)
 
     scores_by_contact = _latest_scores_by_contact(db, current_user.org_id)
-    telecallers = {
+    # Not just telecallers: `created_by` can be the founder or an ad_manager,
+    # so a telecaller-only map would render the founder's own additions as
+    # "Unknown" — the exact question this audit trail exists to answer.
+    org_users = {
         u.id: u.name
         for u in db.query(User).filter(User.org_id == current_user.org_id).all()
     }
+    telecallers = org_users
 
     out = []
     for lead in leads:
@@ -123,6 +127,14 @@ async def get_leads_board(
             "deal_value": lead.deal_value,
             "telecaller_name": telecallers.get(lead.assigned_to),
             "days_stuck": max(0, days_stuck),
+            # Who put this lead in the system, as opposed to who owns it.
+            # created_by_role comes off the lead (a snapshot taken at creation)
+            # rather than the user's role today, so a telecaller since promoted
+            # doesn't retroactively turn their old additions into founder
+            # additions. None on both = added before provenance was tracked.
+            "created_by_name": org_users.get(lead.created_by),
+            "created_by_role": lead.created_by_role,
+            "created_at": lead.created_at.isoformat() if lead.created_at else None,
         })
 
     return {"stages": KANBAN_STAGES, "leads": out}
@@ -1563,6 +1575,43 @@ async def get_leads_zombie(
     return {"leads": zombies, "threshold_days": cfg["zombie_days"]}
 
 
+@router.get("/leads/archived", status_code=status.HTTP_200_OK)
+async def list_archived_leads(
+    current_user: User = Depends(require_role("founder", "admin")),
+    db: Session = Depends(get_db),
+):
+    """The archive bin — what restore_lead is reachable from.
+
+    Registered before `/leads/{lead_id}` in this module so "archived" is not
+    swallowed as a lead id by that wildcard route (the same shadowing that
+    once broke /leads/dedupe — see get_lead_detail's docstring).
+    """
+    archived = (
+        db.query(Lead)
+        .execution_options(**{INCLUDE_ARCHIVED_LEADS: True})
+        .filter(Lead.org_id == current_user.org_id, Lead.deleted_at.isnot(None))
+        .order_by(Lead.deleted_at.desc())
+        .all()
+    )
+    users = {u.id: u.name for u in db.query(User).filter(User.org_id == current_user.org_id).all()}
+    return {
+        "leads": [
+            {
+                "id": lead.id,
+                "display_id": lead_display_id(current_user.organization.slug, lead.id),
+                "name": lead.name or lead.contact_key,
+                "phone": lead.phone,
+                "source": lead.source,
+                "pipeline_stage": lead.pipeline_stage,
+                "deal_value": lead.deal_value,
+                "telecaller_name": users.get(lead.assigned_to),
+                "created_by_name": users.get(lead.created_by),
+                "deleted_by_name": users.get(lead.deleted_by),
+                "deleted_at": lead.deleted_at.isoformat() if lead.deleted_at else None,
+            }
+            for lead in archived
+        ]
+    }
 @router.get("/leads/{lead_id}", status_code=status.HTTP_200_OK)
 async def get_lead_detail(
     lead_id: str,
@@ -1618,6 +1667,11 @@ async def get_lead_detail(
     telecaller = (
         db.query(User).filter(User.id == lead.assigned_to).first()
         if lead and lead.assigned_to
+        else None
+    )
+    creator = (
+        db.query(User).filter(User.id == lead.created_by).first()
+        if lead and lead.created_by
         else None
     )
     touchpoints = [
@@ -1683,8 +1737,18 @@ async def get_lead_detail(
         "deal_value": lead.deal_value if lead else None,
         "score": latest_score,
         "telecaller_name": telecaller.name if telecaller else None,
+        # The Edit modal's Assign-to dropdown needs the id, not just the
+        # display name, to preselect the current owner — without it the modal
+        # had to offer a "(keep current)" placeholder instead of showing who
+        # the lead is actually assigned to.
+        "assigned_to": lead.assigned_to if lead else None,
         "days_stuck": days_stuck,
         "created_at": lead.created_at.isoformat() if lead and lead.created_at else None,
+        # Lead add-into-system audit: who put this lead in, in what capacity,
+        # and when. All three are null for leads created before provenance was
+        # tracked, and the UI says so rather than guessing.
+        "created_by_name": creator.name if creator else None,
+        "created_by_role": lead.created_by_role if lead else None,
         "touchpoints": touchpoints,
         "score_history": score_history,
         "memory": memory,
@@ -1694,6 +1758,214 @@ async def get_lead_detail(
             else None
         ),
         "duplicates": duplicates,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Founder lead deletion — archive (default) and permanent
+# ---------------------------------------------------------------------------
+
+def _load_lead_including_archived(db: Session, lead_id: str, org_id: str) -> Lead:
+    """Fetch a lead by id OR contact_key, archived ones included.
+
+    Every other read in this file goes through the global archive filter
+    (app/database.py) and must not see archived leads. These three endpoints
+    are the deliberate exception: restore and permanent-delete only ever
+    operate on a lead that is already archived, so they'd 404 on their own
+    target under the default filter.
+    """
+    lead = (
+        db.query(Lead)
+        .execution_options(**{INCLUDE_ARCHIVED_LEADS: True})
+        .filter(Lead.org_id == org_id)
+        .filter(or_(Lead.id == lead_id, Lead.contact_key == lead_id))
+        .first()
+    )
+    if lead is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"Lead {lead_id} not found")
+    return lead
+
+
+@router.delete("/leads/{lead_id}", status_code=status.HTTP_200_OK)
+async def delete_lead(
+    lead_id: str,
+    permanent: bool = Query(
+        False,
+        description="Physically delete the lead row instead of archiving it. Irreversible.",
+    ),
+    current_user: User = Depends(require_role("founder", "admin")),
+    db: Session = Depends(get_db),
+):
+    """Remove a lead from the pipeline. Founder/admin only.
+
+    Two modes, because "delete this lead" means two genuinely different things:
+
+    - **Archive** (default). Sets `deleted_at`/`deleted_by`. The lead vanishes
+      from the board, every list, every telecaller's inbox and every dashboard
+      aggregate (enforced centrally — see app/database.py), but the row and all
+      its history survive and a founder can restore it. This is the right
+      default: the common cases are a junk enquiry or a wrong number, and both
+      are recoverable mistakes.
+    - **Permanent** (`?permanent=true`). Physically deletes the row, plus the
+      records that are meaningless without it: its stage-change history and its
+      pending follow-ups. Call-log rows are kept with `lead_id` cleared — those
+      are activity/attendance records of work a telecaller actually did, and
+      erasing them would quietly reduce that telecaller's measured output.
+
+    **Call recordings, transcripts and AI analysis are NOT deleted in either
+    mode.** They key off `contact_key`, not `lead_id`, and they're the org's
+    record of calls that really happened — feeding attendance, quality scores
+    and telecaller performance. Deleting a lead is a pipeline decision, not a
+    licence to rewrite call history, so the response says plainly what was kept
+    rather than letting the founder assume the recordings went too.
+    """
+    from app.models import CallLog, FollowUp
+
+    lead = _load_lead_including_archived(db, lead_id, current_user.org_id)
+    lead_name = lead.name or lead.contact_key
+
+    if not permanent:
+        if lead.deleted_at is not None:
+            # Not an error — the caller wanted it gone and it is gone. Saying
+            # so beats a 409 that a double-tap or a retry would trigger.
+            return {
+                "id": lead.id,
+                "deleted": True,
+                "permanent": False,
+                "already_archived": True,
+                "message": f"{lead_name} was already archived.",
+            }
+        lead.deleted_at = datetime.now(timezone.utc)
+        lead.deleted_by = current_user.id
+        add_notification(
+            db,
+            org_id=current_user.org_id,
+            notification_type="lead_archived",
+            title="Lead archived",
+            message=f"{lead_name} was archived and removed from the pipeline.",
+            severity="warning",
+            entity_type="lead",
+            entity_id=lead.id,
+            actor_name=current_user.name,
+        )
+        db.commit()
+        logger.info(
+            "lead.archived id=%s org_id=%s by_user=%s", lead.id, current_user.org_id, current_user.id
+        )
+        return {
+            "id": lead.id,
+            "deleted": True,
+            "permanent": False,
+            "already_archived": False,
+            "message": f"{lead_name} was archived. Its call history is unchanged and it can be restored.",
+        }
+
+    # Permanent. Logged BEFORE the delete — afterwards there is no row left to
+    # identify what was destroyed, and this is the only remaining trace of it.
+    logger.warning(
+        "lead.permanently_deleted id=%s contact_key=%s name=%r org_id=%s by_user=%s stage=%s deal_value=%s",
+        lead.id, lead.contact_key, lead_name, current_user.org_id,
+        current_user.id, lead.pipeline_stage, lead.deal_value,
+    )
+    stage_changes = db.query(LeadStageChange).filter(LeadStageChange.lead_id == lead.id).delete(
+        synchronize_session=False
+    )
+    follow_ups = db.query(FollowUp).filter(FollowUp.lead_id == lead.id).delete(
+        synchronize_session=False
+    )
+    # Kept, not deleted: a call log is a record of work done, and the
+    # telecaller's activity numbers are built from it.
+    call_logs = (
+        db.query(CallLog)
+        .filter(CallLog.lead_id == lead.id)
+        .update({CallLog.lead_id: None}, synchronize_session=False)
+    )
+    add_notification(
+        db,
+        org_id=current_user.org_id,
+        notification_type="lead_deleted",
+        title="Lead permanently deleted",
+        message=f"{lead_name} was permanently deleted. Call recordings for this contact were kept.",
+        severity="warning",
+        entity_type="lead",
+        entity_id=lead.id,
+        actor_name=current_user.name,
+    )
+    db.delete(lead)
+    db.commit()
+    return {
+        "id": lead.id,
+        "deleted": True,
+        "permanent": True,
+        "message": f"{lead_name} was permanently deleted.",
+        # Named explicitly so the founder isn't left guessing what a
+        # "permanent" delete actually reached.
+        "stage_changes_deleted": stage_changes,
+        "follow_ups_deleted": follow_ups,
+        "call_logs_detached": call_logs,
+        "recordings_kept": True,
+    }
+
+
+@router.post("/leads/{lead_id}/restore", status_code=status.HTTP_200_OK)
+async def restore_lead(
+    lead_id: str,
+    current_user: User = Depends(require_role("founder", "admin")),
+    db: Session = Depends(get_db),
+):
+    """Undo an archive — the reason archiving is the default delete.
+
+    The lead returns at whatever pipeline stage it was archived from; that's
+    where the work actually stopped, and resetting it to New would erase real
+    progress. If its assigned telecaller has since been deactivated the lead
+    comes back unassigned rather than silently owned by someone who can no
+    longer log in.
+    """
+    lead = _load_lead_including_archived(db, lead_id, current_user.org_id)
+    if lead.deleted_at is None:
+        return {"id": lead.id, "restored": False, "message": "This lead is not archived."}
+
+    lead.deleted_at = None
+    lead.deleted_by = None
+
+    owner_gone = False
+    if lead.assigned_to:
+        owner = (
+            db.query(User)
+            .filter(User.id == lead.assigned_to, User.is_active == True)  # noqa: E712
+            .first()
+        )
+        if owner is None:
+            lead.assigned_to = None
+            owner_gone = True
+
+    lead_name = lead.name or lead.contact_key
+    add_notification(
+        db,
+        org_id=current_user.org_id,
+        notification_type="lead_restored",
+        title="Lead restored",
+        message=f"{lead_name} was restored to the pipeline at {lead.pipeline_stage}.",
+        severity="info",
+        entity_type="lead",
+        entity_id=lead.id,
+        actor_name=current_user.name,
+    )
+    db.commit()
+    logger.info(
+        "lead.restored id=%s org_id=%s by_user=%s owner_cleared=%s",
+        lead.id, current_user.org_id, current_user.id, owner_gone,
+    )
+    return {
+        "id": lead.id,
+        "restored": True,
+        "pipeline_stage": lead.pipeline_stage,
+        "assigned_to": lead.assigned_to,
+        "message": (
+            f"{lead_name} was restored, but its previous telecaller is no longer active — assign it to someone."
+            if owner_gone
+            else f"{lead_name} was restored at {lead.pipeline_stage}."
+        ),
     }
 
 

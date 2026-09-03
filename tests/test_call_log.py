@@ -129,6 +129,42 @@ def test_sync_resolves_lead_id_by_phone_match(client):
     assert listed["calls"][0]["lead_id"] is not None
 
 
+def test_sync_matches_lead_across_differing_phone_formats(client):
+    """The device call log reports what was dialled; the Lead row holds what was
+    typed in. An exact-string match silently failed to link the two."""
+    headers = _auth_headers(client)
+    client.post(
+        "/api/leads",
+        headers=headers,
+        json={"name": "Ravi", "phone": "9876500001", "source": "organic", "reason": "x"},
+    )
+
+    client.post(
+        "/api/call-log/sync",
+        headers=headers,
+        json={"entries": [_entry("dev-fmt", phone="+91 98765 00001")]},
+    )
+    listed = client.get("/api/call-log", headers=headers).json()
+    assert listed["calls"][0]["lead_id"] is not None
+
+
+def test_sync_does_not_link_a_number_that_is_not_a_lead(client):
+    headers = _auth_headers(client)
+    client.post(
+        "/api/leads",
+        headers=headers,
+        json={"name": "Ravi", "phone": "9876500001", "source": "organic", "reason": "x"},
+    )
+
+    client.post(
+        "/api/call-log/sync",
+        headers=headers,
+        json={"entries": [_entry("dev-stranger", phone="+919000000009")]},
+    )
+    listed = client.get("/api/call-log", headers=headers).json()
+    assert listed["calls"][0]["lead_id"] is None
+
+
 # Regression cover: entry.lead_id was trusted verbatim with no check that it
 # actually belongs to the caller's own org — a malformed or malicious client
 # could link a call-log row to an arbitrary lead id, an IDOR-style linkage

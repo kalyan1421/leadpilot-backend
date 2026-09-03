@@ -7,6 +7,7 @@ all. This module gives the phone's real call history somewhere to sync to.
 """
 
 import logging
+import re
 import uuid
 from datetime import datetime
 from typing import Optional
@@ -34,6 +35,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/call-log", tags=["call-log"])
 
 
+def _phone_digits(phone: Optional[str]) -> str:
+    """Last 10 digits of a phone number, or "" when there aren't any."""
+    digits = re.sub(r"\D", "", phone or "")
+    return digits[-10:] if len(digits) >= 10 else ""
+
+
 @router.post("/sync", response_model=CallLogSyncResponse)
 async def sync_call_log(
     payload: CallLogSyncRequest,
@@ -48,12 +55,17 @@ async def sync_call_log(
     # Best-effort resolve each phone to a known lead in this org, so tapping a
     # call-log tile can navigate straight to the lead (same as an app-placed
     # call already does).
-    phones = {e.phone for e in payload.entries}
+    # Matched on normalised last-10 digits, not the raw string: the device call
+    # log reports whatever the caller dialled ("+91 98765 43210") while the Lead
+    # row holds however it was typed in ("9876543210"), so an exact-string
+    # `IN (...)` silently failed to link calls that plainly belong to a lead.
+    # Same normalisation as calls.py's /leads/dedupe.
     lead_by_phone = {
-        row.phone: row.id
+        digits: row.id
         for row in db.query(Lead.id, Lead.phone).filter(
-            Lead.org_id == current_user.org_id, Lead.phone.in_(phones)
+            Lead.org_id == current_user.org_id, Lead.phone.isnot(None)
         )
+        if (digits := _phone_digits(row.phone))
     }
     # entry.lead_id is client-supplied and was previously trusted verbatim
     # with no ownership check — a malformed or malicious client could link a
@@ -88,7 +100,7 @@ async def sync_call_log(
     linked_entries = 0
     for entry in payload.entries:
         claimed = entry.lead_id if entry.lead_id in valid_lead_ids else None
-        lead_id = claimed or lead_by_phone.get(entry.phone)
+        lead_id = claimed or lead_by_phone.get(_phone_digits(entry.phone))
         row = existing_by_device_id.get(entry.device_call_id)
         if row is not None:
             row.duration_seconds = entry.duration_seconds

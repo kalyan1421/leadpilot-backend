@@ -71,6 +71,12 @@ def test_diarization_uses_semantic_role_not_first_speaker(monkeypatch, tmp_path)
         ]
         return {"agent_speaker": "SPEAKER_2", "confidence": "high"}
 
+    # Force the Sarvam path — without this, _identify_roles prefers Gemini
+    # whenever gemini_api_keys is set (e.g. a real key present in a local
+    # .env during test runs), silently making a REAL network call instead of
+    # exercising fake_extract, and asserting against whatever Gemini happens
+    # to answer rather than this test's own fixture.
+    monkeypatch.setattr(sarvam.settings, "gemini_api_keys", None)
     monkeypatch.setattr(sarvam, "sarvam_extract", fake_extract)
 
     transcript = sarvam._parse_diarized(str(tmp_path))
@@ -84,13 +90,45 @@ def test_diarization_uses_semantic_role_not_first_speaker(monkeypatch, tmp_path)
     assert transcript["role_mapping"] == "semantic_v1"
 
 
+def test_diarization_flags_low_confidence_role_mapping(monkeypatch, tmp_path):
+    """A classifier answer the model itself rates 'low' confidence must not be
+    persisted identically to a confident one — that's exactly how a swapped
+    AGENT/USER label goes unnoticed downstream."""
+    payload = {
+        "language_code": "te-IN",
+        "diarized_transcript": {
+            "entries": [
+                {"speaker_id": "lead-voice", "transcript": "Hello?", "start_time_seconds": 0},
+                {"speaker_id": "agent-voice", "transcript": "Hi, calling from Acme.", "start_time_seconds": 2},
+            ]
+        },
+    }
+    (tmp_path / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    # Force the Sarvam path (not a real Gemini call) — _identify_roles prefers
+    # Gemini whenever gemini_api_keys is set, same isolation the other
+    # Sarvam-path tests in this file use.
+    monkeypatch.setattr(sarvam.settings, "gemini_api_keys", None)
+    monkeypatch.setattr(
+        sarvam, "sarvam_extract",
+        lambda *a, **k: {"agent_speaker": "SPEAKER_2", "confidence": "low"},
+    )
+
+    transcript = sarvam._parse_diarized(str(tmp_path))
+
+    assert transcript["role_mapping"] == "semantic_v1_low_confidence"
+    # The classifier's answer is still USED (better than a coin flip) — only
+    # the confidence label changes, not the mapping itself.
+    assert [turn["role"] for turn in transcript["turns"]] == ["USER", "AGENT"]
+
+
 def test_stored_transcript_role_repair_preserves_every_turn(monkeypatch):
     turns = [
         {"speaker_id": "lead", "role": "AGENT", "content": "హలో"},
         {"speaker_id": "rep", "role": "USER", "content": "ఆసన్ నుండి మాట్లాడుతున్నాను"},
         {"speaker_id": "lead", "role": "AGENT", "content": "చెప్పండి"},
     ]
-    monkeypatch.setattr(sarvam, "_infer_agent_speaker", lambda _entries, _ids: "rep")
+    monkeypatch.setattr(sarvam, "_infer_agent_speaker", lambda _entries, _ids: ("rep", "high"))
 
     repaired = sarvam.reclassify_transcript_roles(turns)
 
@@ -209,7 +247,7 @@ def test_a_failed_classification_never_breaks_transcription(monkeypatch):
     )
 
     assert sarvam._identify_roles(_ROLE_MSGS, _ROLE_SCHEMA) is None
-    assert _infer_agent_speaker_returns_none_on_failure(monkeypatch) is None
+    assert _infer_agent_speaker_returns_none_on_failure(monkeypatch) == (None, None)
 
 
 def _infer_agent_speaker_returns_none_on_failure(monkeypatch):

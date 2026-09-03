@@ -132,6 +132,12 @@ class AudioCall(Base):
     # re-sending the exact same recording and return the existing call_id instead
     # of creating a duplicate Lead/AudioCall/ProcessingJob.
     content_hash = Column(String(64), nullable=True, index=True)
+    # How this recording reached us: "app_call" (placed via the app's Call
+    # button), "auto_detected_realtime" / "auto_detected_backfill" (a call the
+    # telecaller made or took outside the app, matched to a lead by phone
+    # number), or "manual_upload". Nullable: rows predating auto-detection have
+    # no honest value to backfill, and a client that omits it still uploads fine.
+    capture_source = Column(String(32), nullable=True, index=True)
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -140,6 +146,17 @@ class AudioCall(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
+    )
+
+    # Two near-simultaneous uploads of the identical file (double-tap, or an
+    # outbox retry racing a slow first attempt) used to both pass the
+    # application-level "no existing hash" check in /upload and both create a
+    # full row here — each dispatching its own paid transcribe+analyse
+    # pipeline run. A NULL content_hash (rows predating the column, or a
+    # client that failed to hash) is excluded from the constraint by Postgres
+    # treating each NULL as distinct, same as the app-level check today.
+    __table_args__ = (
+        UniqueConstraint("org_id", "content_hash", name="uq_audio_calls_org_content_hash"),
     )
 
     # Relationships
@@ -241,6 +258,25 @@ class Lead(Base):
     id = Column(String(255), primary_key=True, index=True)
     org_id = Column(String(255), ForeignKey("organizations.id"), nullable=True, index=True)
     assigned_to = Column(String(255), ForeignKey("users.id"), nullable=True, index=True)
+
+    # Provenance — who PUT this lead in the system, as distinct from
+    # `assigned_to` above (who owns/works it). The two diverge whenever a
+    # founder adds a lead and hands it to a telecaller, so `assigned_to` alone
+    # could never answer "who added this?". `created_by_role` is a deliberate
+    # snapshot rather than a join to User.role: a telecaller later promoted or
+    # deactivated must not retroactively rewrite the history of leads they
+    # added. NULL on both means "created before provenance was tracked" —
+    # honest, unlike back-filling it from assigned_to.
+    created_by = Column(String(255), ForeignKey("users.id"), nullable=True, index=True)
+    created_by_role = Column(String(20), nullable=True)
+
+    # Soft delete. A founder deleting a lead must not vaporise its calls,
+    # transcripts, analysis or closed-won revenue — all of which key off
+    # contact_key and would be orphaned by a row delete. Archiving hides the
+    # lead everywhere while keeping that history joinable; a permanent delete
+    # is still available as a separate, explicit API action.
+    deleted_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_by = Column(String(255), ForeignKey("users.id"), nullable=True)
     # NOT globally unique: contact_key is only unique WITHIN an org (see
     # uq_leads_org_contact_key below). Two different orgs onboarding a lead with the
     # same contact_key (e.g. same phone/email-derived slug) must not collide.

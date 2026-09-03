@@ -48,7 +48,7 @@ def _register_founder(client, email="founder@example.com", org_name="Acme"):
     return res.json()
 
 
-def _upload(client, token, *, content=b"fake mp3 bytes", filename="call.mp3", phone="+919876500001"):
+def _upload(client, token, *, content=b"ID3fake mp3 bytes", filename="call.mp3", phone="+919876500001"):
     return client.post(
         "/api/calls/upload",
         headers={"Authorization": f"Bearer {token}"},
@@ -192,7 +192,7 @@ def test_transient_stt_failure_retries_and_succeeds(client, db_session, monkeypa
     with patch.object(sarvam, "transcribe_file", side_effect=_flaky_transcribe_file), \
          patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
-        res = _upload(client, token, content=b"flaky bytes", phone="+919876500002")
+        res = _upload(client, token, content=b"ID3flaky bytes", phone="+919876500002")
 
     assert res.status_code == 202, res.text
     call_id = res.json()["call_id"]
@@ -228,7 +228,7 @@ def test_empty_transcript_skips_analysis_entirely(client, db_session, monkeypatc
     with patch.object(sarvam, "transcribe_file", return_value=dict(empty_result)), \
          patch.object(lead_analyzer, "sarvam_extract", side_effect=_tracking_extract), \
          patch("time.sleep", return_value=None):
-        res = _upload(client, token, content=b"silent recording", phone="+919876500003")
+        res = _upload(client, token, content=b"ID3silent recording", phone="+919876500003")
 
     assert res.status_code == 202, res.text
     call_id = res.json()["call_id"]
@@ -245,3 +245,314 @@ def test_empty_transcript_skips_analysis_entirely(client, db_session, monkeypatc
     # The Score tab must 404 rather than show a fabricated score.
     score_res = client.get(f"/api/calls/{call_id}/score", headers={"Authorization": f"Bearer {token}"})
     assert score_res.status_code == 404
+
+
+def _upload_with_source(client, token, capture_source, *, phone, content):
+    data = {"name": "Priya", "phone": phone, "source": "manual"}
+    if capture_source is not None:
+        data["capture_source"] = capture_source
+    return client.post(
+        "/api/calls/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={"file": ("call.mp3", io.BytesIO(content), "audio/mpeg")},
+        data=data,
+    )
+
+
+def test_upload_persists_capture_source(client, db_session, monkeypatch, tmp_path):
+    """A call auto-detected outside the app must be distinguishable from one
+    placed through the app's Call button."""
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None):
+        res = _upload_with_source(
+            client, token, "auto_detected_realtime",
+            phone="+919876500010", content=b"ID3auto detected call",
+        )
+
+    assert res.status_code == 202, res.text
+    call = db_session.query(AudioCall).filter(AudioCall.call_id == res.json()["call_id"]).first()
+    assert call.capture_source == "auto_detected_realtime"
+
+
+def test_upload_without_capture_source_stores_null(client, db_session, monkeypatch, tmp_path):
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None):
+        res = _upload_with_source(client, token, None, phone="+919876500011", content=b"ID3legacy client call")
+
+    assert res.status_code == 202, res.text
+    call = db_session.query(AudioCall).filter(AudioCall.call_id == res.json()["call_id"]).first()
+    assert call.capture_source is None
+
+
+def test_unknown_capture_source_is_stored_as_null_not_rejected(client, db_session, monkeypatch, tmp_path):
+    """An unrecognised label is an analytics concern, not a reason to refuse to
+    transcribe the telecaller's call."""
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None):
+        res = _upload_with_source(
+            client, token, "something_new", phone="+919876500012", content=b"ID3unknown source call",
+        )
+
+    assert res.status_code == 202, res.text
+    call = db_session.query(AudioCall).filter(AudioCall.call_id == res.json()["call_id"]).first()
+    assert call.capture_source is None
+
+
+def test_recovery_caps_concurrent_pipeline_dispatches(db_session, monkeypatch):
+    """Crash-recovery used to spin up one unmanaged raw thread per stuck job
+    with no cap — a deploy that catches a large batch of orgs mid-upload
+    could fire off dozens of concurrent transcribe+analyse pipelines at once,
+    right when the app is cold-starting. It must never exceed
+    _RECOVERY_MAX_CONCURRENT jobs running at the same time."""
+    import threading
+    import time as time_module
+
+    import app.api.calls as calls_module
+    from app.models import ProcessingJob
+
+    concurrent_now = {"n": 0}
+    peak = {"n": 0}
+    lock = threading.Lock()
+
+    def fake_process(call_id, audio_path):
+        with lock:
+            concurrent_now["n"] += 1
+            peak["n"] = max(peak["n"], concurrent_now["n"])
+        time_module.sleep(0.15)
+        with lock:
+            concurrent_now["n"] -= 1
+
+    monkeypatch.setattr(calls_module, "_process_uploaded_recording", fake_process)
+
+    # More stuck jobs than _RECOVERY_MAX_CONCURRENT, so the cap is actually
+    # exercised rather than trivially satisfied by having too few jobs.
+    n_jobs = calls_module._RECOVERY_MAX_CONCURRENT + 4
+    for i in range(n_jobs):
+        db_session.add(ProcessingJob(
+            id=f"job-{i}", call_id=f"call-recovery-{i}", audio_path=f"/tmp/rec-{i}.mp3",
+            stage="transcribe", status="running", attempts=1, max_attempts=3,
+        ))
+    db_session.commit()
+
+    recovered = calls_module.recover_stuck_jobs()
+    assert recovered == n_jobs
+
+    # Give the bounded executor's workers time to actually run (and re-run,
+    # since the pool is smaller than n_jobs) to completion.
+    time_module.sleep(2.0)
+
+    assert peak["n"] <= calls_module._RECOVERY_MAX_CONCURRENT, (
+        f"peak concurrent dispatches was {peak['n']}, expected <= "
+        f"{calls_module._RECOVERY_MAX_CONCURRENT}"
+    )
+    assert peak["n"] > 1, "test is meaningless if nothing ever ran concurrently"
+
+
+def test_supabase_resolution_timeout_fails_gracefully_not_indefinitely(
+    db_session, monkeypatch,
+):
+    """get_audio_file_path (Supabase mode) is a blocking SDK call with no
+    timeout of its own. A hung/slow Storage response must fail the job into a
+    retryable state within the configured bound, not block the pipeline
+    thread indefinitely."""
+    import time as time_module
+
+    import app.api.calls as calls_module
+    from app.models import ProcessingJob
+
+    monkeypatch.setattr(calls_module, "_SUPABASE_RESOLVE_TIMEOUT_SECONDS", 0.05)
+
+    def hangs_forever(_call_id):
+        time_module.sleep(2)  # far longer than the patched 0.05s timeout
+        return "/tmp/should-never-be-reached.mp3"
+
+    class _HungManager:
+        get_audio_file_path = staticmethod(hangs_forever)
+
+    monkeypatch.setattr("app.utils.s3.get_storage_manager", lambda: _HungManager())
+
+    call_id = "call_supabase_timeout_0001"
+    db_session.add(AudioCall(
+        call_id=call_id, org_id="org-1", transcript={"turns": []},
+        audio_file_url="supabase://calls/call_supabase_timeout_0001/audio.mp3",
+    ))
+    db_session.commit()
+
+    started = time_module.monotonic()
+    calls_module._process_uploaded_recording(
+        call_id, "supabase://calls/call_supabase_timeout_0001/audio.mp3",
+    )
+    elapsed = time_module.monotonic() - started
+
+    assert elapsed < 1.5, (
+        f"took {elapsed:.2f}s — the hung resolution must not be waited out"
+    )
+    job = db_session.query(ProcessingJob).filter(ProcessingJob.call_id == call_id).first()
+    assert job is not None
+    assert job.stage == "failed" and job.status == "failed"
+    assert "Supabase Storage" in (job.error or "")
+
+
+def test_empty_upload_is_rejected_with_400(client, db_session, monkeypatch, tmp_path):
+    """A 0-byte upload (client crash mid-write, an empty picker result) must
+    be rejected outright — previously it stored fine and only failed deep
+    inside transcription, and every SUBSEQUENT 0-byte upload from the same
+    org silently "deduplicated" against it forever (sha256(b"") is a fixed
+    digest), permanently masking a client-side recording bug."""
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+
+    res = _upload(client, token, content=b"", phone="+919876500022")
+
+    assert res.status_code == 400, res.text
+    assert db_session.query(AudioCall).count() == 0
+
+
+def test_a_renamed_non_audio_file_is_rejected_before_entering_the_pipeline(
+    client, db_session, monkeypatch, tmp_path
+):
+    """A file with an audio extension but a body that isn't actually that
+    format (e.g. a screenshot renamed to "recording.mp3") used to sail past
+    the extension check and fail only deep inside transcription, minutes
+    later — now it's caught by a magic-byte sniff up front."""
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+
+    res = _upload(client, token, content=b"\x89PNG\r\n\x1a\nnot actually audio", phone="+919876500023")
+
+    assert res.status_code == 400, res.text
+    assert "doesn't look like" in res.json()["detail"]
+    assert db_session.query(AudioCall).count() == 0
+
+
+def test_a_genuinely_valid_wav_recording_is_accepted(client, db_session, monkeypatch, tmp_path):
+    """Guard against over-triggering: a real WAV header must not be rejected
+    by the new magic-byte check."""
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+    wav_bytes = b"RIFF" + b"\x00\x00\x00\x00" + b"WAVE" + b"fake pcm data follows"
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None):
+        res = _upload(client, token, content=wav_bytes, filename="call.wav", phone="+919876500024")
+
+    assert res.status_code == 202, res.text
+
+
+def test_duplicate_upload_reflects_the_original_calls_actual_status(client, db_session, monkeypatch, tmp_path):
+    """A duplicate re-upload of a recording that already finished (or already
+    failed) processing hours ago used to always say status: "processing" /
+    "already being processed" — misleading, since it's actually long done.
+    The response must reflect the original call's real current status."""
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+    same_bytes = b"ID3already finished recording"
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None):
+        first = _upload(client, token, content=same_bytes, phone="+919876500025")
+    assert first.status_code == 202, first.text
+    call_id = first.json()["call_id"]
+
+    job = db_session.query(ProcessingJob).filter(ProcessingJob.call_id == call_id).first()
+    assert job is not None and job.status == "done"
+
+    second = _upload(client, token, content=same_bytes, phone="+919876500025")
+    assert second.status_code == 202, second.text
+    assert second.json()["status"] == "done"
+    assert "already-processed" in second.json()["message"]
+
+
+def test_duplicate_upload_sequential_returns_same_call_id(client, db_session, monkeypatch, tmp_path):
+    """Re-uploading the exact same bytes (a retry, or the offline outbox
+    replaying a file the server already has) must dedupe via content_hash
+    instead of creating a second AudioCall/ProcessingJob and re-paying for
+    transcription."""
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+    same_bytes = b"ID3identical recording bytes"
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None):
+        first = _upload(client, token, content=same_bytes, phone="+919876500020")
+        assert first.status_code == 202, first.text
+        second = _upload(client, token, content=same_bytes, phone="+919876500020")
+
+    assert second.status_code == 202, second.text
+    assert second.json()["call_id"] == first.json()["call_id"]
+    assert (
+        db_session.query(AudioCall)
+        .filter(AudioCall.call_id == first.json()["call_id"])
+        .count()
+        == 1
+    )
+
+
+def test_duplicate_upload_race_falls_back_to_db_constraint(client, db_session, monkeypatch, tmp_path):
+    """Simulates two near-simultaneous uploads of the identical file: the
+    application-level "does this hash already exist" pre-check races and both
+    requests see "no existing call" before either has committed, so only the
+    DB's own uq_audio_calls_org_content_hash constraint (see the
+    y8r9s0t1u2v3 migration) catches the second INSERT. That must be handled as
+    a graceful "return the winner's call_id", not a raw 500 IntegrityError.
+    """
+    from sqlalchemy.orm import Query
+
+    _redirect_local_storage(monkeypatch, tmp_path)
+    token = _register_founder(client)["access_token"]
+    same_bytes = b"ID3raced recording bytes"
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None):
+        first = _upload(client, token, content=same_bytes, phone="+919876500021")
+    assert first.status_code == 202, first.text
+    winner_call_id = first.json()["call_id"]
+
+    original_first = Query.first
+    already_blinded = {"done": False}
+
+    def _blind_to_existing_hash(self):
+        # Blind only the FIRST content_hash-filtered lookup — the duplicate
+        # pre-check — to simulate the race window where it runs before either
+        # request has committed. The recovery re-query the except-branch runs
+        # AFTER the real IntegrityError (once the winner is genuinely
+        # committed) must see it normally, same as it would in production.
+        if (
+            not already_blinded["done"]
+            and self.whereclause is not None
+            and "content_hash" in str(self.whereclause)
+        ):
+            already_blinded["done"] = True
+            return None
+        return original_first(self)
+
+    with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
+         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch("time.sleep", return_value=None), \
+         patch.object(Query, "first", _blind_to_existing_hash):
+        second = _upload(client, token, content=same_bytes, phone="+919876500021")
+
+    assert second.status_code == 202, second.text
+    assert second.json()["call_id"] == winner_call_id, (
+        "the race loser must return the winner's call_id via the DB constraint, "
+        "not create a second AudioCall row"
+    )
+    assert (
+        db_session.query(AudioCall).filter(AudioCall.call_id == winner_call_id).count() == 1
+    )

@@ -37,6 +37,23 @@ _lock = threading.Lock()
 _key_idx = 0  # rotates forward across GEMINI_API_KEYS on quota/rate errors
 _TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
+# Finish reasons that mean "ran out of budget," not "the model chose to stop."
+_TRUNCATION_FINISH_REASONS = {"MAX_TOKENS"}
+
+
+class GeminiTruncatedError(ValueError):
+    """Gemini hit its token ceiling (thinking + output share one budget) before
+
+    emitting any answer text. Mirrors `sarvam.SarvamTruncatedError` so callers
+    (lead_analyzer._call) can escalate the budget and retry instead of
+    re-issuing the identical request, which would only truncate again.
+    """
+
+    def __init__(self, message: str, *, max_tokens: Optional[int] = None):
+        super().__init__(message)
+        self.max_tokens = max_tokens
+        self.completion_tokens = max_tokens
+
 
 def _keys() -> List[str]:
     return [k.strip() for k in (settings.gemini_api_keys or "").split(",") if k.strip()]
@@ -58,25 +75,48 @@ def _to_gemini(messages: List[Dict[str, str]]):
     return system_instruction, contents
 
 
-def _parse(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Pull the JSON answer out of a generateContent response (ignores thought parts)."""
+def _parse(data: Dict[str, Any], *, effective_max_tokens: Optional[int] = None) -> Dict[str, Any]:
+    """Pull the JSON answer out of a generateContent response (ignores thought parts).
+
+    Raises `GeminiTruncatedError` (not a plain `ValueError`) whenever the
+    finish reason shows the token budget ran out before a usable answer came
+    back — whether that means no text at all, or text cut off mid-JSON — so
+    `lead_analyzer._call` can escalate the budget and retry, the same way it
+    already does for `SarvamTruncatedError`. A plain `ValueError` means
+    something else went wrong (blocked prompt, genuinely malformed output)
+    that re-issuing at a higher budget wouldn't fix.
+    """
     cands = data.get("candidates") or []
     if not cands:
         pf = (data.get("promptFeedback") or {}).get("blockReason")
         raise ValueError(f"Gemini returned no candidates (blockReason={pf})")
     cand = cands[0]
     finish = cand.get("finishReason")
+    truncated = finish in _TRUNCATION_FINISH_REASONS
     parts = ((cand.get("content") or {}).get("parts")) or []
     text = "".join(p.get("text", "") for p in parts
                    if isinstance(p, dict) and not p.get("thought")).strip()
     if not text:
+        if truncated:
+            raise GeminiTruncatedError(
+                f"Gemini truncated before emitting any content (finishReason={finish})",
+                max_tokens=effective_max_tokens,
+            )
         raise ValueError(f"Gemini returned empty content (finishReason={finish})")
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         s, e = text.find("{"), text.rfind("}") + 1
-        if s != -1 and e > s:
-            return json.loads(text[s:e])
+        try:
+            if s != -1 and e > s:
+                return json.loads(text[s:e])
+        except json.JSONDecodeError:
+            pass
+        if truncated:
+            raise GeminiTruncatedError(
+                f"Gemini truncated mid-output (finishReason={finish})",
+                max_tokens=effective_max_tokens,
+            )
         raise ValueError(f"Gemini output was not valid JSON: {text[:200]}")
 
 
@@ -131,9 +171,14 @@ def gemini_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
                         _key_idx = (idx + 1) % len(keys)
                 continue
             r.raise_for_status()
-            return _parse(r.json())
+            return _parse(r.json(), effective_max_tokens=gen_cfg["maxOutputTokens"])
         except httpx.HTTPStatusError:
             raise  # 4xx (bad request / auth) — don't silently rotate; surface it
+        except GeminiTruncatedError:
+            # Not key-specific — every key would truncate identically at this
+            # budget. Let the caller (lead_analyzer._call) escalate and retry,
+            # instead of burning the whole key rotation on a guaranteed repeat.
+            raise
         except Exception as e:  # noqa: BLE001 — transient network/parse; brief retry
             last_err = e
             logger.warning(f"Gemini call failed on key #{idx + 1}: {str(e)[:120]}")

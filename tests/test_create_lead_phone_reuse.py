@@ -1,11 +1,17 @@
-"""Regression cover: create_lead used to key new leads by slugify_contact(name)
-only, never checking phone. Two different display names for the same real
-person (a typo, "Rakesh S." vs "Rakesh Sharma", a later name edit) slugify to
-two different contact_keys — a manually re-entered lead for a phone that
-already had one silently spawned a second, orphaned Lead/history split
-instead of reusing the existing row, the exact class of bug
-upload_recording's own stale-override phone fallback already guards against
-on the call-upload side."""
+"""Phone is the identity of a lead, and one phone number is one lead.
+
+Two layers of history here. create_lead originally keyed new leads by
+slugify_contact(name) alone, never checking phone: two display names for the
+same real person ("Rakesh S." vs "Rakesh Sharma", a typo, a later name edit)
+slugify differently, so re-entering a lead for a number that already had one
+spawned a second orphaned row and split the contact's history. That was fixed
+by keying on the normalised phone, which merged the duplicate silently.
+
+Silent merge then turned out to be its own bug: the second telecaller got a
+201 and believed their enquiry had been saved, when in fact their reason and
+source had been discarded into an existing row owned by someone else. So the
+duplicate is now REJECTED with 409, naming the owner, and phone is mandatory —
+a lead with no number can neither be deduplicated nor called."""
 
 
 def _register_founder(client, email="founder@example.com"):
@@ -17,7 +23,7 @@ def _register_founder(client, email="founder@example.com"):
     return res.json()
 
 
-def test_same_phone_different_name_reuses_the_existing_lead(client):
+def test_same_phone_different_name_is_rejected_as_a_duplicate(client):
     founder = _register_founder(client)
     headers = {"Authorization": f"Bearer {founder['access_token']}"}
 
@@ -32,15 +38,36 @@ def test_same_phone_different_name_reuses_the_existing_lead(client):
     second = client.post(
         "/api/leads",
         # A typo'd/edited name for the SAME phone number.
-        json={"name": "Rakesh S.", "phone": "9876543210", "reason": "inbound", "source": "meta"},
+        json={"name": "Rakesh S.", "phone": "9876543210", "reason": "walk-in", "source": "referral"},
         headers=headers,
     )
-    assert second.status_code == 201, second.text
-    assert second.json()["created"] is False, "must reuse the existing lead, not spawn a second one"
-    assert second.json()["contact_key"] == first.json()["contact_key"]
+    assert second.status_code == 409, second.text
+    # The error has to name the existing lead, or the telecaller is told "this
+    # already exists" with no way to find out where it went.
+    assert "Rakesh Sharma" in second.json()["detail"]
+    assert second.headers["X-Lead-Contact-Key"] == first.json()["contact_key"]
 
     board = client.get("/api/leads/board", headers=headers)
     assert len(board.json()["leads"]) == 1, "only one lead should exist for this phone number"
+
+
+def test_duplicate_is_matched_across_phone_formats(client):
+    """+91 98765 43210, 098765 43210 and 9876543210 are one person, so all
+    three must collide — a duplicate rule that a leading zero defeats is not
+    a duplicate rule."""
+    founder = _register_founder(client)
+    headers = {"Authorization": f"Bearer {founder['access_token']}"}
+
+    client.post(
+        "/api/leads",
+        json={"name": "Rakesh Sharma", "phone": "9876543210"},
+        headers=headers,
+    )
+    for variant in ("+91 98765 43210", "098765 43210", "0091-9876543210"):
+        res = client.post("/api/leads", json={"name": "Rakesh", "phone": variant}, headers=headers)
+        assert res.status_code == 409, f"{variant} should have been seen as a duplicate: {res.text}"
+
+    assert len(client.get("/api/leads/board", headers=headers).json()["leads"]) == 1
 
 
 def test_different_phone_same_name_still_creates_a_second_lead(client):
@@ -66,17 +93,25 @@ def test_different_phone_same_name_still_creates_a_second_lead(client):
     assert len(board.json()["leads"]) == 2
 
 
-def test_no_phone_still_falls_back_to_name_deduplication(client):
+def test_phone_is_required(client):
+    """A lead with no number can't be deduplicated, can't be dialled, and can't
+    have a later recording attached to it, so it is refused at the door rather
+    than saved as an un-deduplicable name slug."""
     founder = _register_founder(client)
     headers = {"Authorization": f"Bearer {founder['access_token']}"}
 
-    first = client.post(
+    res = client.post(
         "/api/leads", json={"name": "Priya Verma", "reason": "inbound", "source": "meta"}, headers=headers
     )
-    assert first.status_code == 201
+    assert res.status_code == 400, res.text
+    assert "phone" in res.json()["detail"].lower()
 
-    second = client.post(
-        "/api/leads", json={"name": "Priya Verma", "reason": "inbound", "source": "meta"}, headers=headers
-    )
-    assert second.status_code == 201
-    assert second.json()["created"] is False
+    assert client.get("/api/leads/board", headers=headers).json()["leads"] == []
+
+
+def test_short_phone_is_rejected(client):
+    founder = _register_founder(client)
+    headers = {"Authorization": f"Bearer {founder['access_token']}"}
+
+    res = client.post("/api/leads", json={"name": "Priya Verma", "phone": "98765"}, headers=headers)
+    assert res.status_code == 400, res.text

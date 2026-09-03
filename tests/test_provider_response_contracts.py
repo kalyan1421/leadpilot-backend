@@ -133,6 +133,20 @@ def test_sarvam_extract_raises_loudly_when_no_tool_call_and_no_parseable_content
         sarvam.sarvam_extract([{"role": "user", "content": "hi"}], schema=_SCHEMA, tool_name="extract")
 
 
+def test_sarvam_extract_prose_fallback_rejects_an_invalid_brace_span(monkeypatch):
+    """The prose fallback locates content between the FIRST '{' and LAST '}'
+    in free text — if the model discusses more than one JSON-looking snippet
+    (e.g. two separate examples), that span is not valid JSON on its own and
+    used to raise a raw, uncaught JSONDecodeError instead of the same clear
+    "no tool_call and no parseable content" error truly empty content
+    already gets."""
+    content = 'Two examples: {"a": 1} and separately {"b": 2}'
+    _stub_sarvam_client(monkeypatch, _FakeMessage(tool_calls=None, content=content))
+
+    with pytest.raises(ValueError, match="no tool_call and no parseable content"):
+        sarvam.sarvam_extract([{"role": "user", "content": "hi"}], schema=_SCHEMA, tool_name="extract")
+
+
 def test_sarvam_extract_raises_loudly_on_malformed_tool_call_json(monkeypatch):
     """Contract-break case: the tool call arguments string itself is not
     valid JSON (e.g. Sarvam changed how it encodes them, or truncated
@@ -285,6 +299,23 @@ def test_parse_diarized_returns_a_clear_error_when_the_job_produced_no_output_fi
     assert result["turns"] == []
     assert result["quality"] == "failed"
     assert result["error"] == "no Sarvam output json"
+
+
+def test_parse_diarized_returns_a_clear_error_on_a_corrupted_output_file(tmp_path):
+    """A truncated/corrupted download (network blip mid-download_outputs, disk
+    full, etc.) must degrade to the same clear failed-quality shape as "no
+    output files" — not raise a raw JSONDecodeError up through
+    transcribe_file() -> _run_with_rotation() into the caller's generic
+    exception handler."""
+    out_dir = tmp_path / "job_output"
+    out_dir.mkdir()
+    (out_dir / "result.json").write_text("{not valid json", encoding="utf-8")
+
+    result = sarvam._parse_diarized(str(out_dir))
+
+    assert result["turns"] == []
+    assert result["quality"] == "failed"
+    assert "corrupt Sarvam output json" in result["error"]
 
 
 def test_parse_diarized_raises_loudly_on_an_unrecognized_output_shape(tmp_path):
