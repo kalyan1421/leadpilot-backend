@@ -104,6 +104,11 @@ class OrgProfileRequest(BaseModel):
     logo_url: Optional[str] = None
     address: Optional[str] = None
     alert_config: Optional[AlertConfig] = None
+    # P0-4 rollout flag for per-telecaller lead scoping (see
+    # docs/LEAD_ASSIGNMENT_SPEC.md). Founder-only, and should only be flipped
+    # to True after scripts/backfill_lead_assignment.py has been run for this
+    # org — otherwise a telecaller's inbox goes from "everything" to "empty".
+    strict_lead_scoping: Optional[bool] = None
 
 
 class OrgProfileResponse(BaseModel):
@@ -124,6 +129,7 @@ class OrgProfileResponse(BaseModel):
     logo_url: Optional[str] = None
     address: Optional[str] = None
     alert_config: Optional[AlertConfig] = None
+    strict_lead_scoping: bool = False
 
     class Config:
         from_attributes = True
