@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Protocol
 
+from app.config import settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -28,6 +30,38 @@ class SarvamTranscriber:
     the translation endpoint only when the user taps ``View English``.
     """
 
+    #: The only mode that would DESTROY the canonical transcript: it replaces the
+    #: spoken Indic text with an English translation. Every other Saaras mode
+    #: (transcribe / codemix / verbatim / translit) keeps what was actually said.
+    _FORBIDDEN_MODE = "translate"
+    _FALLBACK_MODE = "codemix"
+
+    @classmethod
+    def _mode(cls) -> str:
+        """Honour SARVAM_STT_MODE, except the one value that would lose the original language.
+
+        This used to be hardcoded to "transcribe" to stop a deployment-level
+        SARVAM_STT_MODE=translate from replacing Telugu with English — a real
+        risk, but the guard was far too broad: it silently ignored the setting
+        entirely, so `codemix` could never be switched on no matter what the
+        environment said. Measured 2026-09-07, that mattered: in `transcribe`
+        mode Saaras writes English words phonetically in Telugu script
+        ("పర్సోనిక్ సెంటర్" for the client's own business name "Personics
+        Center", "అపాయింట్మెంట్" for "appointment"), which is unreadable for a
+        founder and forces the analysis LLM to decode business terms through a
+        Telugu spelling. `codemix` writes each language in its own script and
+        leaves the Telugu untouched.
+        """
+        mode = (settings.sarvam_stt_mode or cls._FALLBACK_MODE).strip().lower()
+        if mode == cls._FORBIDDEN_MODE:
+            logger.warning(
+                "SARVAM_STT_MODE=translate would replace the spoken language with English "
+                "in the stored transcript; using %r instead. English is available on demand "
+                "via the translation endpoint.", cls._FALLBACK_MODE,
+            )
+            return cls._FALLBACK_MODE
+        return mode
+
     def transcribe(self, audio_path: str, language: str | None = None) -> Dict[str, Any]:
         from app.utils.sarvam import transcribe_file
         # 'unknown' lets Sarvam auto-detect Hindi / Telugu / English etc.
@@ -35,9 +69,7 @@ class SarvamTranscriber:
         try:
             return transcribe_file(
                 audio_path,
-                # Never let a deployment-level SARVAM_STT_MODE=translate
-                # replace Telugu/Hindi/etc. in the canonical transcript.
-                mode="transcribe",
+                mode=self._mode(),
                 with_diarization=True,
                 num_speakers=2,
                 language_code=lang_code,

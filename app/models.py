@@ -304,6 +304,22 @@ class Lead(Base):
     discount_pct = Column(Float, nullable=True)
     list_price = Column(Integer, nullable=True)
 
+    # When this lead became a CUSTOMER — deliberately separate from both
+    # `pipeline_stage` and `closed_at` above.
+    #
+    # Not a 10th kanban stage: every revenue/goal/leakage/zombie query in
+    # dashboard.py tests `pipeline_stage == "Closed Won"`, so a lead parked in
+    # a "Client" stage would silently drop out of revenue reporting.
+    #
+    # Not closed_at either: that tracks a won DEAL and is deliberately CLEARED
+    # when a lead is reopened, so revenue can't double-count. Being a customer
+    # isn't undone by reopening a deal — so moving out of Closed Won leaves
+    # this alone. Only an explicit un-mark clears it.
+    #
+    # NULL = not a client. Set automatically on the first move into Closed Won,
+    # or by hand from either app.
+    client_since = Column(DateTime(timezone=True), nullable=True, index=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -552,3 +568,136 @@ class CaptureTelemetry(Base):
     def __repr__(self):
         return f"<CaptureTelemetry(outcome='{self.outcome}', device='{self.device_manufacturer} {self.device_model}')>"
 
+
+
+class OrgService(Base):
+    """One treatment an org offers — "Hair PRP", "Botox", "Laser Hair Removal".
+
+    LeadPilot's orgs are clinics, so what a client received after converting is
+    the thing the founder actually wants to report on. Free-text service names
+    would make "Hair PRP", "hair prp" and "PRP hair" three different rows and
+    make that reporting impossible, so visits pick from this list instead.
+    """
+
+    __tablename__ = "org_services"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+
+    name = Column(String(160), nullable=False)
+    # The usual price. Overridable per visit — clinics discount, bundle and
+    # run offers constantly, so this is a default, never the truth about what
+    # someone actually paid (that lives on ClientVisit.amount).
+    default_price = Column(Integer, nullable=True)
+    # "Hair" / "Skin" / "Beauty" — free-form grouping for the picker.
+    category = Column(String(60), nullable=True)
+
+    # Retire rather than delete: a discontinued treatment must not vanish from
+    # the visits that recorded it. Same reasoning as Lead's soft delete.
+    is_active = Column(Boolean, nullable=False, default=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    __table_args__ = (UniqueConstraint("org_id", "name", name="uq_org_services_org_name"),)
+
+    def __repr__(self):
+        return f"<OrgService(name='{self.name}', org_id='{self.org_id}')>"
+
+
+class ClientVisit(Base):
+    """One appointment a CLIENT actually attended.
+
+    Keyed to a Lead, not a separate client entity: a client IS a lead with
+    `client_since` set (see Lead.client_since), and splitting them would strand
+    the phone number, call history, memory bubble and recordings on the other
+    record.
+    """
+
+    __tablename__ = "client_visits"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
+
+    visited_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    # What they ACTUALLY paid, which routinely isn't the sum of the list prices
+    # — packages, discounts, part payments. Nullable: a consultation or a
+    # follow-up within a package may cost nothing.
+    amount = Column(Integer, nullable=True)
+    notes = Column(Text, nullable=True)
+
+    created_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    services = relationship(
+        "ClientVisitService", back_populates="visit", cascade="all, delete-orphan"
+    )
+
+    def __repr__(self):
+        return f"<ClientVisit(lead_id='{self.lead_id}', visited_at='{self.visited_at}')>"
+
+
+class ClientPackage(Base):
+    """A prepaid block of sessions a client bought — "6 PRP sessions for
+    ₹40,000", which clinics sell constantly and which does not fit one visit.
+
+    The money is recorded ONCE here, at purchase. Each later session is a visit
+    line item pointing back at this row with no price, so the client's lifetime
+    value counts the ₹40,000 a single time instead of either six times or not
+    at all — and "how many sessions are left?", the question reception actually
+    gets asked, is answerable.
+    """
+
+    __tablename__ = "client_packages"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
+
+    # Which treatment the sessions are for. Snapshot name for the same reason
+    # ClientVisitService does it: renaming the service later must not rewrite
+    # what was sold.
+    service_id = Column(String(255), ForeignKey("org_services.id"), nullable=True, index=True)
+    service_name = Column(String(160), nullable=False)
+
+    total_sessions = Column(Integer, nullable=False)
+    amount = Column(Integer, nullable=True)
+    purchased_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    notes = Column(Text, nullable=True)
+
+    created_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    def __repr__(self):
+        return f"<ClientPackage(lead_id='{self.lead_id}', service='{self.service_name}', sessions={self.total_sessions})>"
+
+
+class ClientVisitService(Base):
+    """A line item on a visit: one treatment given, at the price charged."""
+
+    __tablename__ = "client_visit_services"
+
+    id = Column(String(255), primary_key=True, index=True)
+    visit_id = Column(String(255), ForeignKey("client_visits.id"), nullable=False, index=True)
+    # Nullable so a service retired (or hard-deleted in some future cleanup)
+    # doesn't take the visit's history with it.
+    service_id = Column(String(255), ForeignKey("org_services.id"), nullable=True, index=True)
+
+    # A deliberate SNAPSHOT, not a join. Renaming "Botox" to "Botox (Forehead)"
+    # next year must not silently rewrite what last year's visits say was done
+    # — same reasoning as Lead.created_by_role.
+    service_name = Column(String(160), nullable=False)
+    price = Column(Integer, nullable=True)
+
+    # Set when this session was drawn from a prepaid package rather than paid
+    # for on the day. Sessions used = the count of line items pointing here, so
+    # a deleted visit correctly gives the session back.
+    package_id = Column(String(255), ForeignKey("client_packages.id"), nullable=True, index=True)
+
+    visit = relationship("ClientVisit", back_populates="services")
+
+    def __repr__(self):
+        return f"<ClientVisitService(name='{self.service_name}', visit_id='{self.visit_id}')>"

@@ -211,7 +211,14 @@ async def update_member(
     user = db.query(User).filter(User.id == user_id, User.org_id == current_user.org_id).first()
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Team member not found")
-    if user.role == "founder" and current_user.role != "founder" and (body.role is not None or body.is_active is not None):
+    # Identity fields join role/is_active under this guard. An admin renaming a
+    # founder or moving their login email is every bit as much "modifying a
+    # founder's account" as demoting them — arguably more, since changing the
+    # email is what decides who can sign in as them.
+    _touches_founder_account = any(
+        v is not None for v in (body.role, body.is_active, body.name, body.email, body.phone)
+    )
+    if user.role == "founder" and current_user.role != "founder" and _touches_founder_account:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only a founder can modify a founder's account")
 
     # Both guards below have to run BEFORE anything is assigned to `user`,
@@ -256,8 +263,79 @@ async def update_member(
         deactivated = body.is_active is False and user.is_active is True
         user.is_active = body.is_active
 
-    db.commit()
+    # --- Identity fields -----------------------------------------------------
+    # users.email and users.phone are GLOBALLY unique (see models.User), not
+    # unique-per-org, so both clash checks must span every org — scoping them to
+    # current_user.org_id would pass the check and then blow up on the DB
+    # constraint at commit. Same shape as invite_member's pre-checks above.
+    changed: List[str] = []
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="name cannot be blank")
+        if name != user.name:
+            user.name = name
+            changed.append("name")
+
+    if body.email is not None:
+        email = body.email.strip().lower()
+        if email != (user.email or "").lower():
+            clash = db.query(User).filter(func.lower(User.email) == email, User.id != user.id).first()
+            if clash is not None:
+                if clash.org_id == current_user.org_id:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        detail=f"{clash.name} on your team already uses this email address",
+                    )
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    detail="This email is already registered to another account",
+                )
+            user.email = email
+            changed.append("email")
+
+    if body.phone is not None:
+        # "" means "clear it", which is distinct from omitting the field
+        # entirely (leave it alone) — see UpdateMemberRequest.phone.
+        phone = body.phone.strip() or None
+        if phone != user.phone:
+            if phone is not None:
+                clash = db.query(User).filter(User.phone == phone, User.id != user.id).first()
+                if clash is not None:
+                    if clash.org_id == current_user.org_id:
+                        raise HTTPException(
+                            status.HTTP_409_CONFLICT,
+                            detail=f"{clash.name} on your team already uses this phone number",
+                        )
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        detail="This phone number is already registered to another account",
+                    )
+            user.phone = phone
+            changed.append("phone")
+
+    try:
+        db.commit()
+    except IntegrityError:
+        # The uniqueness pre-checks above are TOCTOU against this commit: two
+        # founders editing two members to the same email both pass them and
+        # race to UPDATE. The loser must get the same 409 as the non-racing
+        # case, not an unhandled 500 — identical reasoning to invite_member.
+        db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="This email or phone number is already registered.",
+        )
     db.refresh(user)
+    if changed:
+        # An email change rewrites who can sign in as this person, so the
+        # change is traceable in the logs even though the API returns 200 the
+        # same way it does for a role tweak. Values are deliberately not
+        # logged — only which fields moved.
+        logger.info(
+            "team.member_updated user_id=%s org_id=%s by_user=%s fields=%s",
+            user.id, current_user.org_id, current_user.id, ",".join(changed),
+        )
     if deactivated:
         # messaging.send() is a blocking HTTPS round-trip to Google — called
         # straight from this async handler it parks the whole event loop for

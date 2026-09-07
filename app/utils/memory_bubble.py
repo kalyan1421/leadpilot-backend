@@ -19,13 +19,13 @@ The LLM call is small (summaries only, never raw transcripts), so it stays fast
 and cheap even with many calls.
 """
 
-import json
 import logging
 import re
 import time
 from typing import Dict, Any, List, Optional
 
 from app.config import settings
+from app.utils.gemini import GeminiTruncatedError
 from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 logger = logging.getLogger(__name__)
@@ -77,7 +77,8 @@ the latest version. Attribute each fact to the call number it most recently came
 CALLS (oldest first):
 {calls_block}
 
-Return ONLY this JSON (no markdown, no preamble):
+Record the result with the given tool. The shape below documents what each field
+means (the tool schema enforces it — do not wrap anything in markdown):
 
 {{
   "facts": [
@@ -137,8 +138,14 @@ _MEMORY_SCHEMA = {
 
 class MemoryBubbleBuilder:
     def __init__(self):
-        # Sarvam is the sole provider (rotation handled in app/utils/sarvam.py).
-        self.model = settings.sarvam_chat_model
+        # Follows REASONING_PROVIDER, the same switch LeadAnalyzer and
+        # PreCallBriefGenerator use. This module used to hardcode Sarvam, so
+        # setting REASONING_PROVIDER=gemini moved scoring and pre-call briefs
+        # to Gemini but silently left memory synthesis on Sarvam — a split
+        # brain across the three features that read the same contact history,
+        # and an outage on the unselected provider that nothing explained.
+        self.provider = (settings.reasoning_provider or "sarvam").lower()
+        self.model = settings.gemini_model if self.provider == "gemini" else settings.sarvam_chat_model
 
     def build(self, contact_key: str, calls: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """
@@ -190,18 +197,21 @@ class MemoryBubbleBuilder:
         last: Optional[Exception] = None
         budget = _BASE_MAX_TOKENS
         for attempt in range(_MAX_RETRIES + 1):
+            messages = [
+                {"role": "system", "content": "You synthesise cumulative sales memory for a prospect."},
+                {
+                    "role": "user",
+                    "content": _MEMORY_PROMPT.format(calls_block=calls_block, shown_desc=shown_desc),
+                },
+            ]
             try:
-                return sarvam_extract(
-                    [
-                        {"role": "system", "content": "You synthesise cumulative sales memory for a prospect."},
-                        {
-                            "role": "user",
-                            "content": _MEMORY_PROMPT.format(calls_block=calls_block, shown_desc=shown_desc),
-                        },
-                    ],
-                    schema=_MEMORY_SCHEMA, tool_name="record_memory", model=self.model, max_tokens=budget,
-                )
-            except SarvamTruncatedError as e:
+                if self.provider == "gemini":
+                    from app.utils.gemini import gemini_extract
+                    return gemini_extract(messages, schema=_MEMORY_SCHEMA, tool_name="record_memory",
+                                          model=self.model, max_tokens=budget)
+                return sarvam_extract(messages, schema=_MEMORY_SCHEMA, tool_name="record_memory",
+                                      model=self.model, max_tokens=budget)
+            except (SarvamTruncatedError, GeminiTruncatedError) as e:
                 # Not transient — the model spent the budget thinking and never
                 # reached the tool call, so an identical retry can only truncate
                 # identically. Escalate and go again immediately; nothing
@@ -275,48 +285,6 @@ class MemoryBubbleBuilder:
                 clean.append({"category": cat, "text": text, "call_index": ci,
                               "confidence": f.get("confidence", "medium")})
         return clean
-
-    @staticmethod
-    def _strip(content: str) -> str:
-        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
-        content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.MULTILINE)
-        content = re.sub(r"\s*```\s*$", "", content, flags=re.MULTILINE)
-        return content.strip()
-
-    @staticmethod
-    def _parse(content: str) -> Optional[Dict[str, Any]]:
-        try:
-            return json.loads(content)
-        except json.JSONDecodeError:
-            pass
-        s, e = content.find("{"), content.rfind("}") + 1
-        if s != -1 and e > s:
-            try:
-                return json.loads(content[s:e])
-            except json.JSONDecodeError:
-                pass
-        logger.error(f"Could not parse memory bubble JSON: {content[:300]}")
-        return None
-
-    @staticmethod
-    def _empty(contact_key: str) -> Dict[str, Any]:
-        return {
-            "contact_key": contact_key,
-            "total_calls": 0,
-            "facts": [],
-            "cumulative_bant": {
-                "budget": {"score": 0, "note": ""},
-                "authority": {"score": 0, "note": ""},
-                "need": {"score": 0, "note": ""},
-                "timeline": {"score": 0, "note": ""},
-            },
-            "running_verdict": "Junk",
-            "sentiment_trend": "flat",
-            "open_objections": [],
-            "pending_commitments": [],
-            "next_call_strategy": "",
-            "headline": "No history yet",
-        }
 
 
 _builder: Optional[MemoryBubbleBuilder] = None

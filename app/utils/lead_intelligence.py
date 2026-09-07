@@ -30,8 +30,16 @@ def lead_score_from_calls(call_analyses: List[Dict[str, Any]]) -> int:
 
 
 def _has_buy_signal(call_analyses: List[Dict[str, Any]]) -> bool:
+    """A buy signal is something the PROSPECT says. Agent turns tagged 'close'
+    (the telecaller *asking* for a commitment) used to count too, so any call
+    where the rep merely attempted a close promoted the lead to High Intent /
+    HIGH INTENT chip regardless of the answer. Legacy tags with no role are
+    still counted (older analyses)."""
     for a in call_analyses:
         for t in (a.get("intent_tags") or []):
+            role = (t.get("role") or "").upper()
+            if role == "AGENT":
+                continue
             if t.get("intent") in ("buy_signal", "close"):
                 return True
     return False
@@ -260,12 +268,21 @@ CALL_SCORE_WEIGHTS = {"overall": 0.45, "lead_quality": 0.30, "sentiment": 0.25}
 # The four emotional bands shown in the Figma sentiment-timeline legend,
 # mapped from the raw -1..1 per-turn sentiment score. Ordered by valence:
 #   frustrated < cautious < neutral < interested
+#
+# Boundaries sit at the midpoints of the five values the analyzer now emits
+# (-1.0, -0.5, 0.0, +0.5, +1.0 — the anchored integer -2..2 scale rescaled; see
+# lead_analyzer._sentiment_items). Each of those lands squarely in the band its
+# own anchor names, so a turn the model called "cautious" (-1) can no longer be
+# rendered "frustrated" by the timeline sitting next to it. The old cut points
+# (-0.35 / -0.05 / 0.35) were fitted to the previous free-float output, whose
+# measured spread was mean 0.12 / stdev 0.18 — under them, -0.5 read as
+# "frustrated" and a mildly negative -0.1 read as "cautious".
 def sentiment_label(score: float) -> str:
-    if score <= -0.35:
+    if score <= -0.75:
         return "frustrated"
-    if score <= -0.05:
+    if score <= -0.25:
         return "cautious"
-    if score < 0.35:
+    if score < 0.25:
         return "neutral"
     return "interested"
 
@@ -320,6 +337,27 @@ def sentiment_score(sentiment_arc: Optional[List[Dict[str, Any]]], *, prospect_r
     return _to_0_100(avg) if avg is not None else 0
 
 
+def sentiment_score_or_none(
+    sentiment_arc: Optional[List[Dict[str, Any]]], *, prospect_role: str = "USER"
+) -> Optional[int]:
+    """Same ring value, but None when the call has NO sentiment signal at all.
+
+    `sentiment_score` returns 0 in that case, which is right for a ring (draw an
+    empty circle) and wrong for the composite: 0 is the *worst possible* value on
+    a 0-100 scale, so feeding it to `call_score` actively penalises a call for a
+    sentiment stage that FAILED rather than a prospect who was unhappy. Measured
+    2026-09-07 — one of three re-runs of the same call returned an empty arc
+    (every sentiment chunk truncated), and that alone moved the hero Call Score
+    by 7 points on a low-scoring call and ~19 on a strong one, with nothing on
+    screen to say the number was built from a failure.
+
+    `call_score` already renormalises over whichever components it is given, so
+    passing None is the behaviour its own docstring describes.
+    """
+    avg = _avg_sentiment(sentiment_arc, prospect_role=prospect_role)
+    return _to_0_100(avg) if avg is not None else None
+
+
 # Whole-call positive/neutral/negative — the same 3-value vocabulary as
 # lead_analyzer.py's per-turn fallback label (_norm_arc), applied here to a
 # call's *average* sentiment (see _avg_sentiment) rather than one turn.
@@ -347,16 +385,24 @@ def sentiment_timeline(
     *,
     turn_seconds: Optional[Dict[int, int]] = None,
     segments: int = 5,
+    prospect_role: str = "USER",
 ) -> Dict[str, Any]:
     """
     Bucket the per-turn sentiment arc into `segments` equal time slices for the
     Figma 'Sentiment Timeline' bar. Each slice gets a label (frustrated/cautious/
     neutral/interested) + average score, plus a one-line caption.
 
+    Like sentiment_score() this reads the PROSPECT's turns (how the lead felt),
+    falling back to every turn only when roles are absent. It used to mix the
+    agent's (near-constant, polite) tone into every slice, which both flattened
+    the bar and made it disagree with the ring computed next to it.
+
     `turn_seconds`: optional {turn_index -> seconds} built from the transcript
     timestamps. When absent, arc points are spaced evenly (no real clock).
     """
-    arc = [t for t in (sentiment_arc or []) if isinstance(t.get("score"), (int, float))]
+    scored = [t for t in (sentiment_arc or []) if isinstance(t.get("score"), (int, float))]
+    prospect = [t for t in scored if (t.get("role") or "").upper() == prospect_role]
+    arc = prospect or scored
     if not arc:
         return {"segments": [], "caption": "No sentiment signal in this call."}
 

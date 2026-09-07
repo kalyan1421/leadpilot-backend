@@ -210,3 +210,94 @@ def test_sync_accepts_a_lead_id_that_actually_belongs_to_the_caller(client):
 
     listed = client.get("/api/call-log", headers=headers).json()
     assert listed["calls"][0]["lead_id"] == own_lead_id
+
+
+# ---------------------------------------------------------------------------
+# has_audio — "a recording exists", which is NOT the same as "linked to an
+# AudioCall". The mobile call list shows a play affordance off this, so a
+# false positive means a dead button and a 404.
+# ---------------------------------------------------------------------------
+
+def _link_audio(db_session, phone, *, audio_file_url):
+    """Attach an AudioCall to the CallLog row for `phone`."""
+    import uuid
+
+    from app.models import AudioCall, CallLog
+
+    row = db_session.query(CallLog).filter(CallLog.phone == phone).first()
+    assert row is not None, f"no call-log row for {phone}"
+    call_id = f"call_{phone}_{uuid.uuid4().hex[:8]}"
+    db_session.add(
+        AudioCall(
+            call_id=call_id,
+            org_id=row.org_id,
+            telecaller_id=row.telecaller_id,
+            transcript={"turns": []},
+            audio_file_url=audio_file_url,
+            timestamp=row.called_at,
+        )
+    )
+    row.audio_call_id = call_id
+    db_session.commit()
+    return call_id
+
+
+def _only(calls, phone):
+    return next(c for c in calls if c["phone"] == phone)
+
+
+def test_has_audio_is_false_without_a_linked_call(client):
+    headers = _auth_headers(client)
+    client.post("/api/call-log/sync", headers=headers, json={"entries": [_entry("dev-1")]})
+
+    calls = client.get("/api/call-log", headers=headers).json()["calls"]
+
+    assert calls[0]["audio_call_id"] is None
+    assert calls[0]["has_audio"] is False
+
+
+def test_has_audio_is_true_only_when_a_recording_exists(client, db_session):
+    """The distinction this flag exists for: an AudioCall row can carry
+    analysis with no reachable audio, and that must not advertise playback."""
+    headers = _auth_headers(client)
+    client.post(
+        "/api/call-log/sync",
+        headers=headers,
+        json={
+            "entries": [
+                _entry("dev-with", phone="+919000000001"),
+                _entry("dev-without", phone="+919000000002"),
+            ]
+        },
+    )
+    _link_audio(db_session, "+919000000001", audio_file_url="local://call/audio.mp3")
+    _link_audio(db_session, "+919000000002", audio_file_url="")
+
+    calls = client.get("/api/call-log", headers=headers).json()["calls"]
+
+    assert _only(calls, "+919000000001")["has_audio"] is True
+    # Linked to an AudioCall, but with no audio behind it.
+    assert _only(calls, "+919000000002")["audio_call_id"] is not None
+    assert _only(calls, "+919000000002")["has_audio"] is False
+
+
+def test_has_audio_does_not_leak_across_orgs(client, db_session):
+    """The lookup is org-scoped; another org's AudioCall with a colliding id
+    must never light up this org's play button."""
+    headers = _auth_headers(client)
+    client.post(
+        "/api/call-log/sync", headers=headers,
+        json={"entries": [_entry("dev-1", phone="+919000000003")]},
+    )
+    call_id = _link_audio(db_session, "+919000000003", audio_file_url="local://x/audio.mp3")
+
+    # Re-home that AudioCall to a different org, as if it belonged elsewhere.
+    from app.models import AudioCall
+
+    audio = db_session.query(AudioCall).filter(AudioCall.call_id == call_id).first()
+    audio.org_id = "some-other-org"
+    db_session.commit()
+
+    calls = client.get("/api/call-log", headers=headers).json()["calls"]
+
+    assert calls[0]["has_audio"] is False

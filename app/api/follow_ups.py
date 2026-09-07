@@ -6,6 +6,7 @@ founder dashboard's "missed follow-up rate" leakage metric had no real source
 data. This gives the telecaller app somewhere real to sync to.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,7 @@ from app.schemas_follow_up import (
     FollowUpUpdate,
 )
 from app.utils.notifications import add_notification
+from app.utils.push_notifications import send_push_to_user
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,29 @@ async def create_follow_up(
         if lead_exists is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Lead not found")
 
+    # Whose queue the task belongs to. Defaults to the caller, which is the only
+    # thing the telecaller app ever wants; a founder booking work for the team
+    # (e.g. a client recall) may name the owner instead. A telecaller cannot
+    # push work onto a colleague.
+    owner_id = current_user.id
+    if payload.telecaller_id is not None and payload.telecaller_id != current_user.id:
+        if current_user.role not in ("founder", "admin"):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, detail="Only a founder can assign a follow-up to someone else"
+            )
+        assignee = (
+            db.query(User)
+            .filter(
+                User.id == payload.telecaller_id,
+                User.org_id == current_user.org_id,
+                User.is_active.is_(True),
+            )
+            .first()
+        )
+        if assignee is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Telecaller not found")
+        owner_id = assignee.id
+
     # No client-supplied idempotency key exists yet (would need a mobile app
     # change + a new column), so this schedules(lead_id, due_at) request had
     # no way to tell "the identical request, retried after a timeout" apart
@@ -78,7 +103,7 @@ async def create_follow_up(
         db.query(FollowUp)
         .filter(
             FollowUp.org_id == current_user.org_id,
-            FollowUp.telecaller_id == current_user.id,
+            FollowUp.telecaller_id == owner_id,
             FollowUp.lead_id == payload.lead_id,
             FollowUp.due_at == payload.due_at,
             FollowUp.created_at >= datetime.now(timezone.utc) - timedelta(seconds=30),
@@ -91,7 +116,7 @@ async def create_follow_up(
     record = FollowUp(
         id=str(uuid.uuid4()),
         org_id=current_user.org_id,
-        telecaller_id=current_user.id,
+        telecaller_id=owner_id,
         lead_id=payload.lead_id,
         note=payload.note,
         due_at=payload.due_at,
@@ -111,6 +136,21 @@ async def create_follow_up(
     )
     db.commit()
     db.refresh(record)
+
+    # A task booked for somebody else is only useful if they hear about it.
+    # A telecaller scheduling their own follow-up needs no push — they were
+    # standing in the app when they made it.
+    if owner_id != current_user.id:
+        # Blocking HTTPS round-trip to Google; offloaded so it doesn't park the
+        # event loop, same as the stage-change push in dashboard.py.
+        await asyncio.to_thread(
+            send_push_to_user,
+            db, owner_id,
+            title="Follow-up scheduled for you",
+            body=(payload.note or "A follow-up was added to your list")
+            + (f" — {lead.name or lead.contact_key}" if lead else ""),
+            data={"type": "follow_up_scheduled", "lead_id": record.lead_id or ""},
+        )
     return record
 
 

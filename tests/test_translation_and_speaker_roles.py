@@ -141,6 +141,17 @@ def test_stored_transcript_role_repair_preserves_every_turn(monkeypatch):
 
 
 def test_canonical_transcript_is_always_original_language(monkeypatch):
+    """The stored transcript must never be an English translation.
+
+    Updated 2026-09-07: this used to assert `mode == "transcribe"`, which pinned
+    the IMPLEMENTATION (a hardcoded literal) rather than the invariant in its own
+    name. Saaras has several modes that all preserve what was actually said —
+    transcribe, codemix, verbatim, translit — and only ONE, `translate`, replaces
+    it with English. Pinning the literal meant `codemix` could never be enabled,
+    which measurably mattered: in `transcribe` mode English words come back
+    spelled phonetically in Telugu script ("పర్సోనిక్ సెంటర్" for the client's
+    own business name "Personics Center"). The assertion now pins the invariant:
+    whatever mode is configured, it is never the destructive one."""
     received = {}
 
     def fake_transcribe_file(_path, **kwargs):
@@ -152,9 +163,28 @@ def test_canonical_transcript_is_always_original_language(monkeypatch):
     result = SarvamTranscriber().transcribe("call.m4a")
 
     assert result["language"] == "te"
-    assert received["mode"] == "transcribe"
+    assert received["mode"] != "translate", "the stored transcript must not be translated"
     assert received["language_code"] == "unknown"
     assert received["with_diarization"] is True
+
+
+def test_a_deployment_setting_cannot_translate_the_canonical_transcript(monkeypatch):
+    """The hardcode this replaced existed for a real reason — keep that covered
+    explicitly now that the setting is honoured."""
+    from app.utils.transcription import settings as transcription_settings
+
+    received = {}
+
+    def fake_transcribe_file(_path, **kwargs):
+        received.update(kwargs)
+        return {"turns": [], "language": "te"}
+
+    monkeypatch.setattr(sarvam, "transcribe_file", fake_transcribe_file)
+    monkeypatch.setattr(transcription_settings, "sarvam_stt_mode", "translate")
+
+    SarvamTranscriber().transcribe("call.m4a")
+
+    assert received["mode"] != "translate"
 
 
 # ---------------------------------------------------------------------------

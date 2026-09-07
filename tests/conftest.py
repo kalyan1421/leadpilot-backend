@@ -14,6 +14,24 @@ from app.ratelimit import limiter
 
 
 @pytest.fixture(autouse=True)
+def _block_live_sarvam_calls(monkeypatch):
+    """No test may reach the real Sarvam API. Found 2026-09-07: the upload
+    pipeline tests only stub `lead_analyzer.sarvam_extract`, but the memory
+    bubble rebuild they trigger runs on its own daemon thread through
+    `memory_bubble.sarvam_extract` -> a real HTTP call (visible as a burst of
+    402 "No credits available" tracebacks mid-suite once the keys ran dry —
+    and as real spend when they hadn't). Fail fast at client construction
+    instead; tests that exercise rotation replace `_client_for` themselves,
+    and a test-level monkeypatch overrides this fixture-level one."""
+    import app.utils.sarvam as sarvam
+
+    def _blocked(key):
+        raise RuntimeError("live Sarvam API call blocked in tests — stub sarvam_extract/_client_for")
+
+    monkeypatch.setattr(sarvam, "_client_for", _blocked)
+
+
+@pytest.fixture(autouse=True)
 def _disable_rate_limiter():
     """The rate limiter keeps its counters in a process-wide in-memory store
     that the single imported `app` shares across every test. Without this,
