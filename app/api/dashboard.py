@@ -836,7 +836,13 @@ async def get_team_status(
     ):
         last_call_by_tc[call.telecaller_id] = call.timestamp  # later rows overwrite -> latest wins
 
+    # Today's closes: both the count and the money, from the same rows. They
+    # used to disagree — the Performance Matrix's "Deals Closed Today" card was
+    # fed by `closed_won`, which is every lead the telecaller has EVER closed,
+    # while its rupee note came from here. A team that closed nothing today
+    # read as "4 deals · 0" on a page whose subtitle is "how today is going".
     revenue_today_by_tc: Dict[str, int] = {tid: 0 for tid in telecaller_ids}
+    closed_today_by_tc: Dict[str, int] = {tid: 0 for tid in telecaller_ids}
     for lead in (
         db.query(Lead)
         .filter(
@@ -850,6 +856,7 @@ async def get_team_status(
         revenue_today_by_tc[lead.assigned_to] = (
             revenue_today_by_tc.get(lead.assigned_to, 0) + (lead.deal_value or 0)
         )
+        closed_today_by_tc[lead.assigned_to] = closed_today_by_tc.get(lead.assigned_to, 0) + 1
 
     # Currently-open leads sitting with each telecaller — the Performance
     # Matrix's "Leads" column. Terminal stages excluded: a telecaller's
@@ -886,7 +893,10 @@ async def get_team_status(
             ),
             "calls": metrics_by_tc.get(tc.id, {}).get("calls", 0),
             "connected": metrics_by_tc.get(tc.id, {}).get("connected", 0),
+            # All-time: every lead of theirs currently sitting in Closed Won.
             "closed_won": metrics_by_tc.get(tc.id, {}).get("closed_won", 0),
+            # Just today, and paired with revenue_today below off the same rows.
+            "closed_today": closed_today_by_tc.get(tc.id, 0),
             "quality": metrics_by_tc.get(tc.id, {}).get("quality", 0),
             "trend": metrics_by_tc.get(tc.id, {}).get("trend"),
             "revenue_today": revenue_today_by_tc.get(tc.id, 0),
