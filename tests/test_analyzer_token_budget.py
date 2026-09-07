@@ -55,7 +55,18 @@ def test_truncation_escalates_the_budget_instead_of_repeating_the_request(monkey
 
 def test_a_truncating_provider_is_eventually_given_up_on(monkeypatch):
     """Escalation is bounded — it must not loop forever on a provider that
-    truncates at every budget."""
+    truncates at every budget.
+
+    Updated 2026-09-07: this used to assert exactly `_MAX_RETRIES + 1` attempts,
+    which baked in the assumption that the ladder always runs to its full count.
+    It no longer does. With the floor raised to a measured 32000, doubling twice
+    would ask for 128000 — sarvam-105b's ENTIRE 128K context, prompt included —
+    so the ladder is capped at `_MAX_TOKEN_CEILING`, and once an attempt has
+    truncated AT that ceiling a further retry would be the identical request with
+    an identical outcome, costing another multi-minute reasoning pass for
+    nothing. Stopping there is strictly better, so the assertion now pins the
+    intent (bounded, monotonic, never beyond the ceiling) rather than a
+    particular attempt count."""
     attempts = []
 
     def always_truncates(messages, *, schema, tool_name, model, max_tokens):
@@ -69,8 +80,14 @@ def test_a_truncating_provider_is_eventually_given_up_on(monkeypatch):
     with pytest.raises(RuntimeError, match="failed after retries"):
         LeadAnalyzer()._call([{"role": "user", "content": "hi"}], _SCHEMA, "record_analysis")
 
-    assert len(attempts) == lead_analyzer._MAX_RETRIES + 1
+    assert 0 < len(attempts) <= lead_analyzer._MAX_RETRIES + 1, "must be bounded"
     assert attempts == sorted(attempts), "each attempt must ask for more room, never less"
+    assert max(attempts) <= lead_analyzer._MAX_TOKEN_CEILING, (
+        "must never request more than the ceiling — that is an API error, not a truncation"
+    )
+    assert len(set(attempts)) == len(attempts), (
+        "must never repeat a budget: an identical request can only truncate identically"
+    )
 
 
 def test_an_ordinary_failure_still_backs_off_rather_than_escalating(monkeypatch):

@@ -30,7 +30,14 @@ class Settings(BaseSettings):
     sarvam_base_url: str = "https://api.sarvam.ai"
     sarvam_chat_model: str = "sarvam-105b"       # sarvam-105b (sarvam-30b is DEPRECATED upstream — 400s)
     sarvam_stt_model: str = "saaras:v3"          # batch STT + diarization
-    sarvam_stt_mode: str = "transcribe"          # 'transcribe' (original lang) | 'translate' (→ English)
+    # 'codemix' writes each language in its OWN script — measured 2026-09-07 on real
+    # Telugu-English calls, 'transcribe' rendered English phonetically in Telugu
+    # ("పర్సోనిక్ సెంటర్" for "Personics Center", "అపాయింట్మెంట్" for "appointment"),
+    # which is unreadable for a founder and makes the analysis LLM decode business
+    # terms through a Telugu spelling. Telugu itself is unaffected either way.
+    # 'translate' is refused for the stored transcript (see transcription.py) —
+    # English is available on demand from the translation endpoint.
+    sarvam_stt_mode: str = "codemix"             # codemix | transcribe | verbatim | translit
     sarvam_translate_model: str = "mayura:v1"
     sarvam_output_language: str = "English"      # language for analysis text (notes/summaries/key_points/memory)
     # HTTP read timeout for Sarvam chat calls. sarvam-105b is a REASONING model: a

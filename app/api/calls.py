@@ -1140,8 +1140,8 @@ async def get_call_score(
     from app.models import LeadAnalysis
     from app.utils.memory_bubble import contact_key_from_call_id
     from app.utils.lead_intelligence import (
-        sentiment_score, sentiment_timeline, call_score, score_trend,
-        telecaller_score, mmss_to_seconds,
+        sentiment_score, sentiment_score_or_none, sentiment_timeline, call_score,
+        score_trend, telecaller_score, mmss_to_seconds,
     )
 
     call = _guard_call_access(
@@ -1188,7 +1188,12 @@ async def get_call_score(
     sentiment = sentiment_score(arc)
     timeline = sentiment_timeline(arc, turn_seconds=turn_seconds or None)
 
-    hero = call_score(overall, lead_quality, sentiment)
+    # A call with NO sentiment signal (every sentiment chunk failed — seen live,
+    # 1 run in 3) must not have that counted as a sentiment of 0/100 in the
+    # composite: 0 is the worst possible score, so an analysis FAILURE was
+    # dragging the hero number down exactly like a furious prospect would.
+    # call_score renormalises over the components it is actually given.
+    hero = call_score(overall, lead_quality, sentiment_score_or_none(arc))
 
     # ONE grouped scan powers BOTH the telecaller rolling score and this contact's
     # previous-call trend (avoids a second full-table scan per /score request).

@@ -105,7 +105,18 @@ Swapping the reasoning model is a config change — see [BACKEND_INTEGRATION.md]
 ## Trust, cost & deployment
 
 - **Governance (read before going live):** [GOVERNANCE.md](GOVERNANCE.md) — DPDP consent, no automated adverse
-  decisions, evidence requirement, gold-set gate. Validate scores with `python scripts/gold_set_eval.py`.
+  decisions, evidence requirement, gold-set gate.
+- **AI engine audit (2026-09-07):** [docs/AI_ENGINE_AUDIT_2026-09-07.md](docs/AI_ENGINE_AUDIT_2026-09-07.md)
+  — scorecard, measured token/latency figures, and the ranked backlog. **Read §3b before deploying a
+  prompt change:** the anchored rubric scores harder than the old one, so stored scores and new scores
+  are not on the same scale until stored calls are re-analysed.
+- **Are the scores trustworthy?** Two separate questions, two harnesses:
+  | question | harness |
+  |---|---|
+  | Is a score *right*? (accuracy vs humans) | `python scripts/gold_set_prepare.py` → label → `python scripts/gold_set_eval.py` |
+  | Is a score *stable*? (same call, re-scored) | `python scripts/score_variance.py --usage` |
+  A dimension needs both before anyone is coached on it. Every dimension is `beta` until
+  `gold_set_eval.py` promotes it (see `config/score_dimensions.json`).
 - **Cost:** [COST_ANALYSIS.md](COST_ANALYSIS.md) — STT dominates (~₹45/hr of audio); LLM is a rounding error.
 - **AWS:** swap the in-process recovery for an SQS/Celery worker on `processing_jobs`; `STORAGE_MODE=s3`;
   paid Sarvam tier; managed Postgres. The code is built to port without changes.

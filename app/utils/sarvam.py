@@ -68,6 +68,27 @@ def _keys() -> List[str]:
     return [k.strip() for k in (settings.sarvam_api_keys or "").split(",") if k.strip()]
 
 
+def _log_usage(tool_name: str, resp: Any, max_tokens: Optional[int]) -> None:
+    """Record what a generation actually cost, per stage.
+
+    Every token budget in this codebase (_BASE_MAX_TOKENS=8000 and its
+    doubling ladder) was set from one-off manual measurements written into
+    code comments, because nothing ever logged real usage. A truncation costs
+    a full 60-90s retry, so the budget matters — but so does knowing the p95
+    rather than guessing. One INFO line per call is enough to size these from
+    production traffic instead of anecdote.
+    """
+    u = getattr(resp, "usage", None)
+    if u is None:
+        return
+    completion = getattr(u, "completion_tokens", None)
+    prompt = getattr(u, "prompt_tokens", None)
+    logger.info(
+        f"sarvam usage tool={tool_name} prompt_tokens={prompt} "
+        f"completion_tokens={completion} max_tokens={max_tokens}"
+    )
+
+
 def _client_for(key: str):
     from sarvamai import SarvamAI
     # Explicit timeout: the SDK's default read timeout is shorter than a long
@@ -83,7 +104,9 @@ def _is_quota_error(e: Exception) -> bool:
     header dump contains noise like 'payment=()' that caused false rotations.
     """
     # 401 = invalid key (config error) — let it propagate, don't burn through all keys.
-    if getattr(e, "status_code", None) in (403, 429):
+    # 402 = "No credits available" (insufficient_quota_error) — observed live on
+    # 2026-09-07; previously only matched via the body-message fallback below.
+    if getattr(e, "status_code", None) in (402, 403, 429):
         return True
     body = getattr(e, "body", None)
     msg = ""
@@ -180,15 +203,27 @@ def sarvam_chat(messages: List[Dict[str, str]], *, model: Optional[str] = None,
         if reasoning_effort is not None:
             kw["reasoning_effort"] = reasoning_effort
         resp = client.chat.completions(**kw)
+        _log_usage("chat", resp, max_tokens)
         return resp.choices[0].message.content or ""
 
     return _run_with_rotation(call)
 
 
+# Sampling temperature for every structured (tool-call) extraction. `sarvam_chat`
+# always sent temperature=0.2, but this path sent NOTHING, so scoring ran at the
+# provider's default. Measured on the stored analyses (2026-09-07): the SAME
+# 30-turn transcript scored 16 times came back BANT 52-90 and agent total 22-74
+# — far beyond what wording differences explain. Scores that feed coaching and
+# lead triage must be repeatable; a near-greedy temperature is the single
+# cheapest lever for that with the same model.
+_EXTRACT_TEMPERATURE = 0.1
+
+
 def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
                    tool_name: str = "extract", model: Optional[str] = None,
                    max_tokens: Optional[int] = 4000,
-                   reasoning_effort: Optional[str] = "low") -> Dict[str, Any]:
+                   reasoning_effort: Optional[str] = "low",
+                   temperature: Optional[float] = _EXTRACT_TEMPERATURE) -> Dict[str, Any]:
     """
     Schema-constrained structured output via FORCED tool-calling — the 2026 way to
     guarantee valid JSON (no 'return only JSON' prompt-and-pray, no unparseable output).
@@ -208,11 +243,14 @@ def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
     def call(client):
         kw: Dict[str, Any] = {"messages": messages, "model": mdl,
                               "tools": tools, "tool_choice": tool_choice}
+        if temperature is not None:
+            kw["temperature"] = temperature
         if max_tokens is not None:
             kw["max_tokens"] = max_tokens
         if reasoning_effort is not None:
             kw["reasoning_effort"] = reasoning_effort
         resp = client.chat.completions(**kw)
+        _log_usage(tool_name, resp, max_tokens)
         choice = resp.choices[0]
         msg = choice.message
         tcs = getattr(msg, "tool_calls", None) or []
@@ -222,7 +260,23 @@ def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
             if isinstance(args, str):
                 args = args.strip()
                 if not args:
-                    return {}
+                    # An EMPTY tool-call payload is a provider contract violation,
+                    # not an empty answer — and returning {} for it was silent data
+                    # corruption. Observed live 2026-09-07: sarvam-105b emitted a
+                    # tool call with no arguments; `{}` flowed into
+                    # lead_analyzer._assemble, every clamp() fell back to its floor,
+                    # the absent lead_verdict defaulted to "Cold", and the pipeline
+                    # persisted a fully-shaped all-zero analysis with status
+                    # "completed" — indistinguishable, to every screen and every
+                    # aggregate, from a real call that genuinely scored 0.
+                    # Raise so the caller's retry loop re-issues (this is transient:
+                    # the same call succeeded on the surrounding attempts) and, if it
+                    # persists, the call is marked FAILED with a retry banner instead
+                    # of silently wrong.
+                    raise ValueError(
+                        f"Sarvam returned a '{tool_name}' tool call with EMPTY arguments "
+                        f"(finish_reason={finish}) — no analysis was produced"
+                    )
                 try:
                     return json.loads(args)
                 except json.JSONDecodeError as e:

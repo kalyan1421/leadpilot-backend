@@ -23,11 +23,24 @@ import os
 import statistics
 import sys
 
-DIMS = ["opening", "discovery", "pitch", "objection_handling", "closing"]
+# Each dimension with its scale. punctuality is 0-10, not 0-20 — it was missing
+# here entirely, so it could never be promoted out of `beta` even though
+# GET /api/calls/{id}/score renders it with a trust status from this same config.
+DIMS_SCALED = [("opening", 20), ("discovery", 20), ("pitch", 20),
+               ("objection_handling", 20), ("closing", 20), ("punctuality", 10)]
+DIMS = [d for d, _ in DIMS_SCALED]
 GOLD = "gold_set.json"
 STATUS = os.path.join("config", "score_dimensions.json")
+# Acceptance bar on the 0-20 scale. A dimension scored 0-10 gets a proportional
+# bar (1.5) — the same relative tolerance, not a free pass for being on a
+# smaller scale.
 MAE_BAR = 3.0
 MIN_N = 8
+
+
+def _bar_for(dim: str) -> float:
+    scale = dict(DIMS_SCALED)[dim]
+    return MAE_BAR * scale / 20.0
 
 
 def _ai_scores(call_id):
@@ -52,9 +65,13 @@ def _ai_scores(call_id):
 
 
 def template():
+    if os.path.exists(GOLD):
+        print(f"{GOLD} already exists — refusing to overwrite existing labels."); return
     json.dump([{"call_id": "<paste a real call_id>", "labels": {d: 0 for d in DIMS}}],
               open(GOLD, "w", encoding="utf-8"), indent=2)
-    print(f"Wrote {GOLD} template — fill 30-50 calls with human 0-20 scores per dimension, then re-run.")
+    print(f"Wrote {GOLD} template — fill 30-50 calls with human scores per dimension, then re-run.")
+    print("Easier: `python scripts/gold_set_prepare.py` picks real calls and writes a "
+          "transcript worksheet to label from.")
 
 
 def main():
@@ -91,15 +108,27 @@ def main():
             corr = statistics.correlation(hs, as_) if n >= 2 and len(set(hs)) > 1 and len(set(as_)) > 1 else float("nan")
         except Exception:
             corr = float("nan")
-        passed = mae <= MAE_BAR and n >= MIN_N
+        bar = _bar_for(d)
+        passed = mae <= bar and n >= MIN_N
         result[d] = "validated" if passed else "beta"
-        tag = "VALIDATED ✓" if passed else f"beta (need MAE<={MAE_BAR:.0f}, n>={MIN_N})"
+        tag = "VALIDATED ✓" if passed else f"beta (need MAE<={bar:.1f}, n>={MIN_N})"
         print(f"{d:22} n={n:3}  MAE={mae:4.1f}  corr={corr:+.2f}  ->  {tag}")
 
     if "--write" in sys.argv:
-        json.dump({"_comment": "auto-updated by gold_set_eval.py", **result},
-                  open(STATUS, "w", encoding="utf-8"), indent=2)
-        print(f"\nWrote {STATUS}: {result}")
+        # Merge, don't clobber: the file carries an explanatory _comment and may
+        # carry a deliberate "hidden" set by a human to suppress a dimension in
+        # the UI. A blind rewrite silently un-hid it and dropped the docs.
+        try:
+            existing = json.load(open(STATUS, encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+        merged = dict(existing)
+        for dim, status in result.items():
+            if existing.get(dim) == "hidden":
+                print(f"  keeping {dim} hidden (set manually)"); continue
+            merged[dim] = status
+        json.dump(merged, open(STATUS, "w", encoding="utf-8"), indent=2)
+        print(f"\nWrote {STATUS}: {merged}")
     else:
         print("\n(dry run — re-run with --write to update config/score_dimensions.json)")
 

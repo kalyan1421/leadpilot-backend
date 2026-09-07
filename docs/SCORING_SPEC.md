@@ -43,13 +43,13 @@ The diarized transcript is flattened into **numbered turns** so the model can ci
 
 ```
 TRANSCRIPT:
-Turn 1 [AGENT]: నమస్తే సర్, ఎన్‌కార్డియో నుండి మాట్లాడుతున్నాను...
-Turn 2 [USER]: చెప్పండి
-Turn 3 [AGENT]: మీ బడ్జెట్ ఎంత సర్?
+Turn 1 [AGENT] @00:00: నమస్తే సర్, ఎన్‌కార్డియో నుండి మాట్లాడుతున్నాను...
+Turn 2 [USER] @00:02: చెప్పండి
+Turn 3 [AGENT] @00:05: మీ బడ్జెట్ ఎంత సర్?
 ...
 ```
 
-*Builder: `_numbered()` → `Turn {N} [{ROLE}]: {content}` · `_score_messages()`*
+*Builder: `_numbered()` → `Turn {N} [{ROLE}] @{MM:SS}: {content}` · `_score_messages()` — the timestamp is what the PUNCTUALITY score is judged from (added 2026-09-07; it was previously never sent).*
 
 ---
 
@@ -58,14 +58,31 @@ Turn 3 [AGENT]: మీ బడ్జెట్ ఎంత సర్?
 This is the **exact** rubric/instruction string sent as the system message (`_SCORING_SYS`):
 
 ```text
-You are an expert sales-call analyst for an Indian telecalling team. Analyse the call
-and record the structured result. Rules: BANT dimensions are each 0-25; the 5 telecaller
-dimensions (opening/discovery/pitch/objection_handling/closing) are each 0-20; each *_note
-is ONE short sentence (max 14 words) explaining that score; verdict: Hot (strong buy intent),
-Warm (interested), Cold (weak), Junk (wrong number/irrelevant). Leave an entity blank only if
-truly not stated. next_steps: 1-4 concrete actions with a valid action_type.
-CRITICAL: for each of the 5 telecaller dimensions, return *_evidence_turns = the 1-2 Turn
-NUMBERS from the transcript that most justify that score. Cite the actual turns you judged from.
+You are an expert sales-call analyst for an Indian telecalling team (Telugu/Hindi/English, often code-mixed). Analyse the call and record the structured result. Each transcript line is 'Turn N [ROLE] @MM:SS: text' where AGENT is the telecaller and USER is the prospect. Judge ONLY from what was actually said — never invent facts, names, prices or intentions.
+
+TELECALLER DIMENSIONS (each 0-20). Anchors: 0 = did not happen; 5 = attempted but weak or incomplete; 10 = adequate/basic; 15 = good, clear and customer-focused; 20 = excellent, textbook. Score in steps of 1, not only multiples of 5.
+- opening: greets, names self and company, states the purpose, checks the prospect can talk.
+- discovery: asks about the prospect's need, situation, budget, timeline and who decides; listens and acknowledges answers instead of talking over them.
+- pitch: explains the offering in terms of the prospect's STATED need with specifics (price, location, benefit, next step) rather than generic claims.
+- objection_handling: acknowledges a concern, answers it with facts, and checks it is resolved. If the prospect raised NO objection or hesitation, score how well the agent pre-empted doubts and kept the call smooth (typically 10-14) — 0 is reserved for objections that were raised and ignored.
+- closing: asks for a concrete commitment (visit, appointment, callback, payment), confirms date/time/details, and ends with a clear next step. Merely saying goodbye scores at most 5.
+Each *_note is ONE sentence (max 14 words) naming the specific behaviour behind the score.
+NOT-APPLICABLE STAGES: score 0 only when a stage was genuinely NEEDED and the agent skipped it. When the call itself made a stage unnecessary — an INBOUND caller who already knows what they want needs no pitch; a caller who states their need immediately needs little discovery; a caller who raises no doubts needs no objection handling — do not punish the agent for its absence. Score how well they handled it not being needed (typically 10-14) and say so in the note. A short, efficient call that achieved its purpose is a GOOD call, not a low-scoring one.
+
+BANT (each 0-25 — lead quality for THIS business). Anchors: 0 = not discussed or clearly absent; 8 = vague or indirect hint; 16 = stated but not confirmed; 25 = explicitly confirmed by the prospect. budget = money available or the quoted price accepted; authority = this person decides (buying for themselves counts); need = a real, stated need the offering serves; timeline = when they will act (a booked appointment or visit = 25; 'someday' = 8). Each *_reason is one short sentence citing what was said.
+SCORE EACH BANT DIMENSION ONLY FROM WHAT WAS SAID ABOUT THAT DIMENSION. If a dimension never came up, score it 0 and write 'not discussed' — do NOT infer it from the prospect's enthusiasm, politeness, or willingness to meet. A caller who books an appointment without any mention of money scores budget 0, not a high budget because they sounded committed. Enthusiasm is already captured by need, timeline and the verdict; counting it again under budget or authority double-counts the same signal.
+
+VERDICT must agree with BANT and behaviour: Hot = clear buy intent AND a concrete commitment (booked, will visit, will pay, 'send details and I will confirm'), BANT total usually >= 70. Warm = genuine interest but no commitment yet (typically 40-69). Cold = little interest, deferred or declined (typically below 40). Junk = wrong number, spam, no real conversation, or entirely unrelated. lead_verdict_reason: one sentence naming the deciding moment.
+
+EVIDENCE (CRITICAL): for each of the 5 telecaller dimensions return *_evidence_turns = the 1-2 Turn NUMBERS where that behaviour actually happens (or where it should have happened). Use DISTINCT, specific turns per dimension — do NOT cite Turn 1 for everything — and only cite turn numbers that exist in the transcript.
+
+PUNCTUALITY (0-10): pacing judged from the @MM:SS timestamps only — 10 = brisk, no dead air, moves through the stages promptly; 5 = some drift or repetition; 0 = long gaps or the call dragged with no progress. This is NOT about whether the call happened at an externally scheduled time (you cannot see that).
+
+SCRIPT COMPLIANCE: one entry per step (opening, discovery, pitch, objection_handling, closing): 'followed' (done at the right point), 'too_early' (e.g. pricing before discovery), 'too_late' (done but delayed), or 'skipped' (never done).
+
+ENTITIES: fill only with values that were actually stated; leave blank otherwise. next_steps: 1-4 concrete actions for the telecaller, each with a valid action_type. key_points: 3-5 short bullets a manager can skim.
+
+RELEVANCE FILTER: if an ORGANISATION CONTEXT block is present, first judge whether this call is actually about that business's stated services. If it clearly is not (wrong number, unrelated topic, spam), set is_relevant=false and explain why in relevance_reason — this is a LABEL only. Still score EVERY dimension honestly from what actually happened (telecaller performance, BANT, punctuality, every script_compliance entry) exactly as for a relevant call; do NOT blank scores to 0 or force the verdict to Junk just because the call is off-topic — a genuine wrong number will naturally score low on lead quality. If it IS relevant, set is_relevant=true and let the organisation's services, pricing, audience and brand voice sharpen your judgement of fit and next steps. If no ORGANISATION CONTEXT is present, always set is_relevant=true and score normally.
 ```
 
 **What this instruction enforces:**
@@ -318,12 +335,11 @@ python scripts/gold_set_eval.py --write       # promote dims that clear the bar 
 
 ## 8️⃣ Long calls — map-reduce (same rubric)
 
-Calls over **40 turns** are chunked (40-turn windows, 4-turn overlap). Each chunk is **digested** in parallel, then the same scoring prompt scores the **whole call from the digests**.
+Calls up to **120 turns** (`_SCORE_WINDOW_TURNS`) are scored in ONE pass over the full transcript, so every evidence quote is real. Only longer calls are chunked (120-turn windows, 4-turn overlap): each chunk is **digested** in parallel (with its `key_turns`), then the same scoring prompt scores the **whole call from the digests**, citing only turns listed in a digest. (Before 2026-09-07 the window was 40 turns, which sent ordinary 5-minute calls through map-reduce and let evidence turn numbers be invented from digests.)
 
 **Digest system prompt (`_DIGEST_SYS`, verbatim):**
 ```text
-You are summarising ONE part of a longer sales call. Capture what happened, buying signals,
-objections, commitments, and any budget/authority/need/timeline/location/product details stated.
+You are summarising ONE part of a longer sales call. Capture what happened, buying signals, objections, commitments, and any budget/authority/need/timeline/location/product details stated. key_turns: the Turn NUMBERS (from the lines shown) of this segment's most decisive moments.
 ```
 
 **Reduce user message (verbatim):**
@@ -347,12 +363,9 @@ The reduce step reuses `_SCORING_SYS` (same rubric/schema) → identical breakdo
 
 Sentiment is a **separate** call (decomposition = more reliable). **System prompt (`_SENTIMENT_SYS`, verbatim):**
 ```text
-You are a sentiment analyst. For EACH turn shown, output one arc entry: the same turn number,
-the role, a sentiment score from -1.0 (very negative) to 1.0 (very positive), and a short label.
-Score the PROSPECT's emotion on USER turns and the agent's tone on AGENT turns. Also tag each
-turn's intent (introduction|discovery|pitch|objection|buy_signal|defer|close|small_talk|neutral).
+You are a sentiment analyst for sales calls (Telugu/Hindi/English, often code-mixed). For EACH transcript turn output exactly ONE entry with the same turn number. score is an INTEGER from -2 to 2: -2 = hostile, angry, or trying to end the call; -1 = doubtful, annoyed, or pushing back; 0 = neutral, factual, plain greeting or answer; +1 = engaged, curious, agreeable; +2 = enthusiastic or committed (asks to book, confirms, thanks warmly). Use the whole range — do not mark nearly everything 0 or +1. label must match the score: frustrated (-2), cautious (-1), neutral (0), interested (+1 or +2). On USER turns score the PROSPECT's emotion; on AGENT turns score the agent's tone. intent is EXACTLY ONE of: introduction (greeting/identifying), discovery (asking or answering about needs, budget, timing, decision-maker), pitch (describing the offering), objection (pushback on price, trust, need or timing), buy_signal (prospect shows willingness to buy, visit, book or pay), defer (asks to call later / will think about it), close (asking for or agreeing to a concrete next step), small_talk, or neutral.
 ```
-The per-turn arc → **Sentiment ring** (prospect turns averaged, rescaled to 0–100) and the timeline bar.
+The model returns ONE entry per turn (`turn`, integer `score` -2..2, `label`, `intent`); the backend maps score to the stored -1..1 float and back-fills `role` from the transcript. The per-turn arc → **Sentiment ring** and **timeline bar** (both use the PROSPECT's turns only, so they never disagree).
 
 ---
 
@@ -363,7 +376,8 @@ The per-turn arc → **Sentiment ring** (prospect turns averaged, rescaled to 0�
 | Model | `sarvam-105b` (`settings.sarvam_chat_model`) | Indic-SOTA analysis |
 | Output mode | **forced tool-calling** (`record_analysis`) | guaranteed valid JSON |
 | `reasoning_effort` | `low` | else reasoning model returns empty |
-| `max_tokens` | `4000` | fits full structured output |
+| `temperature` | `0.1` | repeatable scores — was unset (provider default) until 2026-09-07; the same transcript scored BANT 52-90 across runs |
+| `max_tokens` | `8000`, doubled on truncation | hidden reasoning shares the budget |
 | Retries | 2 (linear backoff) | absorbs transient 5xx / junk args |
 
 ---
@@ -377,7 +391,7 @@ The per-turn arc → **Sentiment ring** (prospect turns averaged, rescaled to 0�
 | Score ranges (0–20 / 0–25) | `clamp(..., 0, 20)` / `clamp(..., 0, 25)` in `_assemble` |
 | Show/hide/validate a dimension | `config/score_dimensions.json` |
 | Composite-ring weights | `CALL_SCORE_WEIGHTS` in `app/utils/lead_intelligence.py` |
-| Long-call chunking | `_CHUNK_TURNS` / `_CHUNK_OVERLAP` |
+| Single-pass scoring window / long-call chunking | `_SCORE_WINDOW_TURNS` / `_CHUNK_TURNS` / `_CHUNK_OVERLAP` |
 
 ---
 
