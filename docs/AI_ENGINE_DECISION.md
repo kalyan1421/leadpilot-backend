@@ -7,6 +7,21 @@
 
 ---
 
+> ## ⚠️ SUPERSEDED IN PART — 8 Sep 2026
+>
+> The **cost tables below are stale**. They price sarvam-105b against its pre-5-August-2026
+> rates (output ₹16/1M; it is now ₹73.20/1M) and assume a non-reasoning token profile, which
+> understated the real bill by ~35x on the reasoning line. They also predate any measurement
+> of actual token usage.
+>
+> **`COST_ANALYSIS.md` supersedes every ₹ figure in this document.** The engine-selection
+> reasoning, the language/Indic comparison, and the currency and data-residency arguments
+> here all still stand.
+>
+> Measured outcome: **gemini-3.5-flash-lite** is now the default — ~4x cheaper per call than
+> sarvam-105b, 34x faster, and the only option measured to give a stable verdict on every
+> test call.
+
 ## ⭐ The recommendation in one line
 
 > **Best reasoning we can use → Gemini 3.5 Flash** (score 50/100, beats the pricier Pro), Telugu/Hindi-capable, data in India, **pay in ₹ via UPI**, ~₹**16,200/telecaller/month**.
