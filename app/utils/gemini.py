@@ -75,6 +75,26 @@ def _to_gemini(messages: List[Dict[str, str]]):
     return system_instruction, contents
 
 
+def _log_usage(tool_name: str, data: Dict[str, Any], max_tokens: Optional[int]) -> None:
+    """Mirror of sarvam._log_usage, so the two providers can actually be compared.
+
+    Without this, switching REASONING_PROVIDER was a decision taken blind: the
+    Sarvam path logged what every stage cost and the Gemini path logged nothing,
+    so there was no way to tell whether Gemini was cheaper per call — only that
+    its per-token price is higher. Gemini bills thinking tokens as output too,
+    and reports them separately, so both are recorded.
+    """
+    u = data.get("usageMetadata") or {}
+    if not u:
+        return
+    logger.info(
+        f"gemini usage tool={tool_name} prompt_tokens={u.get('promptTokenCount')} "
+        f"completion_tokens={u.get('candidatesTokenCount')} "
+        f"thoughts_tokens={u.get('thoughtsTokenCount')} "
+        f"total_tokens={u.get('totalTokenCount')} max_tokens={max_tokens}"
+    )
+
+
 def _parse(data: Dict[str, Any], *, effective_max_tokens: Optional[int] = None) -> Dict[str, Any]:
     """Pull the JSON answer out of a generateContent response (ignores thought parts).
 
@@ -171,7 +191,9 @@ def gemini_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
                         _key_idx = (idx + 1) % len(keys)
                 continue
             r.raise_for_status()
-            return _parse(r.json(), effective_max_tokens=gen_cfg["maxOutputTokens"])
+            payload = r.json()
+            _log_usage(tool_name, payload, gen_cfg["maxOutputTokens"])
+            return _parse(payload, effective_max_tokens=gen_cfg["maxOutputTokens"])
         except httpx.HTTPStatusError:
             raise  # 4xx (bad request / auth) — don't silently rotate; surface it
         except GeminiTruncatedError:

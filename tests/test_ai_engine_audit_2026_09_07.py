@@ -552,3 +552,66 @@ def test_the_configured_mode_actually_reaches_the_provider(monkeypatch):
     SarvamTranscriber().transcribe("/tmp/whatever.mp3")
 
     assert seen["mode"] == "codemix"
+
+
+# ---------------------------------------------------------------------------
+# Reasoning-provider configuration (default switched to Gemini 2026-09-08)
+# ---------------------------------------------------------------------------
+
+def _settings(**over):
+    """Build a Settings with the required non-AI fields satisfied, so these
+    tests fail only on the provider rules they are actually about."""
+    from app.config import Settings
+
+    base = dict(jwt_secret_key="x" * 32, sarvam_api_keys="sk-sarvam")
+    base.update(over)
+    return Settings(**base)
+
+
+def test_gemini_provider_without_a_key_refuses_to_boot():
+    """The failure this prevents is silent: `gemini_extract` raises "No
+    GEMINI_API_KEYS configured" on the FIRST upload, the analyzer swallows it,
+    and every call is persisted as a zeroed analysis marked failed. The API
+    keeps serving leads and dashboards, so nothing looks broken — scoring just
+    stops. Better to refuse to start with a precise message."""
+    import pytest
+
+    with pytest.raises(Exception, match="GEMINI_API_KEYS"):
+        _settings(reasoning_provider="gemini", gemini_api_keys=None)
+
+
+def test_gemini_provider_with_a_key_is_accepted():
+    s = _settings(reasoning_provider="gemini", gemini_api_keys="gk-1,gk-2")
+
+    assert s.reasoning_provider == "gemini"
+    assert s.gemini_model == "gemini-3.5-flash-lite", (
+        "full 3.5-flash measured ~5x the cost of flash-lite for no quality gain"
+    )
+
+
+def test_sarvam_provider_needs_no_gemini_key():
+    """Staying on Sarvam for analysis must remain a one-variable change — the
+    INR-native, India-hosted option is a legitimate choice (forex, DPDP)."""
+    s = _settings(reasoning_provider="sarvam", gemini_api_keys=None)
+
+    assert s.reasoning_provider == "sarvam"
+
+
+def test_speech_to_text_keys_are_required_whichever_brain_is_selected():
+    """STT is Sarvam-only regardless of REASONING_PROVIDER. Switching the
+    reasoning brain to Gemini does not remove the Sarvam dependency, and a
+    deploy that drops SARVAM_API_KEYS would transcribe nothing."""
+    import pytest
+
+    with pytest.raises(Exception, match="SARVAM_API_KEYS"):
+        _settings(reasoning_provider="gemini", gemini_api_keys="gk-1",
+                  sarvam_api_keys=None)
+
+
+def test_an_unrecognised_provider_is_rejected_not_silently_defaulted():
+    """A typo like REASONING_PROVIDER=gemeni used to fall through every
+    `== "gemini"` check and silently run Sarvam."""
+    import pytest
+
+    with pytest.raises(Exception, match="not recognised"):
+        _settings(reasoning_provider="gemeni", gemini_api_keys="gk-1")

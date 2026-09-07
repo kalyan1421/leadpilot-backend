@@ -48,11 +48,21 @@ class Settings(BaseSettings):
 
     # Reasoning provider — which LLM does post-call ANALYSIS (scoring / sentiment / digests).
     # STT + diarization ALWAYS stay on Sarvam (Saaras v3); this only swaps the reasoning brain.
-    #   "sarvam" — Indic-tuned, default (no extra key needed)
-    #   "gemini" — Gemini 3.1 Pro: stronger general reasoner (needs GEMINI_API_KEYS + billing)
-    reasoning_provider: str = "sarvam"
+    #   "gemini" — DEFAULT since 2026-09-08. Needs GEMINI_API_KEYS (see the validator below).
+    #   "sarvam" — Indic-tuned, INR-native, India-hosted; no extra key needed.
+    #
+    # Measured 2026-09-08 on the same 3 stored calls, 3 re-scores each (docs/COST_ANALYSIS.md):
+    #                        verdict stable   BANT spread   latency   Rs/call
+    #   sarvam-105b               2/3           26 (max 39)   136 s     1.87
+    #   gemini-3.5-flash-lite     3/3            0             4 s      0.48
+    # sarvam-105b has the cheapest per-token price of the two but bills its hidden
+    # reasoning as output and emits ~14x more of it, so it costs ~4x more per call
+    # AND scored one call Cold, Hot and Warm from the identical transcript.
+    # Trade-offs that are NOT cost: Sarvam is priced in rupees (no forex exposure)
+    # and hosted in India (DPDP/data-residency); Gemini is USD-pegged and Google-hosted.
+    reasoning_provider: str = "gemini"
     gemini_api_keys: Optional[str] = None            # comma-separated; rotated on 429/503
-    gemini_model: str = "gemini-3.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"      # full 3.5-flash costs ~5x for no measured gain
     gemini_thinking_level: str = "low"               # low | medium | high  (Gemini 3 thinking budget)
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     
@@ -119,6 +129,42 @@ class Settings(BaseSettings):
                 "JWT_SECRET_KEY is unset/weak. Set a strong random JWT_SECRET_KEY "
                 "(>=16 chars) in the environment for any non-local deployment, or "
                 "set ALLOW_INSECURE_JWT_SECRET=true for a throwaway local sandbox."
+            )
+        return self
+
+
+    @model_validator(mode="after")
+    def _require_keys_for_reasoning_provider(self):
+        """Refuse to start when the selected reasoning provider has no API keys.
+
+        Without this the misconfiguration is invisible until the first upload:
+        `gemini_extract` raises "No GEMINI_API_KEYS configured", the analyzer
+        swallows it, and the pipeline persists a fully-shaped ALL-ZERO analysis
+        marked `failed` for every call that lands. The API keeps serving leads
+        and dashboards, so nothing looks broken — you just silently stop scoring
+        calls. Failing at boot with a precise message costs thirty seconds to
+        fix; the alternative costs however long it takes someone to notice.
+
+        Same fail-fast posture as the JWT-secret guard above.
+        """
+        provider = (self.reasoning_provider or "").strip().lower()
+        if provider not in ("gemini", "sarvam"):
+            raise ValueError(
+                f"REASONING_PROVIDER={self.reasoning_provider!r} is not recognised. "
+                "Use 'gemini' (default) or 'sarvam'."
+            )
+        if provider == "gemini" and not (self.gemini_api_keys or "").strip():
+            raise ValueError(
+                "REASONING_PROVIDER=gemini but GEMINI_API_KEYS is empty. Set GEMINI_API_KEYS "
+                "(comma-separated), or set REASONING_PROVIDER=sarvam to use Sarvam for analysis. "
+                "Note SARVAM_API_KEYS is still required either way — speech-to-text always "
+                "runs on Sarvam."
+            )
+        # STT is Sarvam-only regardless of which brain does the reasoning.
+        if not (self.sarvam_api_keys or "").strip():
+            raise ValueError(
+                "SARVAM_API_KEYS is empty. Speech-to-text and diarization always run on "
+                "Sarvam (saaras:v3), whatever REASONING_PROVIDER is set to."
             )
         return self
 

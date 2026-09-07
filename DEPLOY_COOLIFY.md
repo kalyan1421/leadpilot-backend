@@ -60,10 +60,13 @@ SARVAM_STT_MODE=transcribe
 SARVAM_TRANSLATE_MODEL=mayura:v1
 
 # Reasoning provider (sarvam | gemini)
-REASONING_PROVIDER=sarvam
-# GEMINI_API_KEYS=<key>            # only if REASONING_PROVIDER=gemini
-# GEMINI_MODEL=gemini-3.1-pro-preview
-# GEMINI_THINKING_LEVEL=low
+REASONING_PROVIDER=gemini          # default since 2026-09-08; STT still runs on Sarvam
+GEMINI_API_KEYS=<key1>,<key2>      # REQUIRED when REASONING_PROVIDER=gemini — the app
+                                   # refuses to BOOT without it (see app/config.py)
+GEMINI_MODEL=gemini-3.5-flash-lite # ~4x cheaper than sarvam-105b and more repeatable
+GEMINI_THINKING_LEVEL=low
+# To stay on Sarvam for analysis instead: REASONING_PROVIDER=sarvam (no Gemini key needed).
+# SARVAM_API_KEYS is required either way — speech-to-text is always Sarvam.
 
 # Storage → Supabase
 STORAGE_MODE=supabase

@@ -14,6 +14,42 @@ from app.ratelimit import limiter
 
 
 @pytest.fixture(autouse=True)
+def _pin_reasoning_provider(monkeypatch):
+    """Pin the analysis provider for the suite.
+
+    Nearly every analyzer/memory/brief test stubs `sarvam_extract` to drive the
+    logic under test (retry, chunking, assembly, truncation). Those tests are
+    about that logic, not about which provider is configured — but they only
+    exercise it if the Sarvam path is the one taken. When the production default
+    flipped to `gemini` on 2026-09-08, 17 of them broke, and worse, they started
+    reaching for the REAL Gemini API instead of the stub.
+
+    Pinning it here makes the dependency explicit instead of accidental. Tests
+    that mean to exercise Gemini override this with their own monkeypatch.
+    """
+    import app.config as app_config
+
+    monkeypatch.setattr(app_config.settings, "reasoning_provider", "sarvam")
+
+
+@pytest.fixture(autouse=True)
+def _block_live_gemini_calls(monkeypatch):
+    """No test may reach the real Gemini API — the counterpart to the Sarvam
+    block below. Added when `gemini` became the default provider: without it a
+    test whose stub no longer matched the active provider would silently make a
+    real, billed HTTP call instead of failing."""
+    import app.utils.gemini as gemini
+
+    def _blocked(*a, **kw):
+        raise RuntimeError(
+            "live Gemini API call blocked in tests — stub gemini_extract, or let "
+            "the _pin_reasoning_provider fixture route through Sarvam"
+        )
+
+    monkeypatch.setattr(gemini.httpx, "post", _blocked)
+
+
+@pytest.fixture(autouse=True)
 def _block_live_sarvam_calls(monkeypatch):
     """No test may reach the real Sarvam API. Found 2026-09-07: the upload
     pipeline tests only stub `lead_analyzer.sarvam_extract`, but the memory
