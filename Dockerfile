@@ -22,10 +22,31 @@ RUN mkdir -p /app/local_storage
 ENV PORT=8000
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+# start-period covers the migration step below as well as app boot.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import os,urllib.request; urllib.request.urlopen('http://localhost:%s/health' % os.environ.get('PORT','8000'))" || exit 1
 
-# Start the server bound to the platform-provided $PORT. The app creates its schema
-# on startup via Base.metadata.create_all() (see app/main.py); Alembic migrations here
-# are incremental patches, not a from-scratch builder, so we do NOT run them on boot.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Migrate, THEN serve.
+#
+# This used to be uvicorn alone, on the reasoning that Base.metadata.create_all()
+# (app/main.py) builds the schema at startup so migrations were only optional
+# incremental patches. That reasoning is wrong, and it cost a production outage
+# on 2026-09-07: create_all creates missing TABLES but never ALTERs an existing
+# one, so a migration that adds a COLUMN is silently never applied. The founder
+# dashboard 500'd on every lead query for ~50 minutes with
+# `column leads.client_since does not exist`, while alembic simultaneously
+# refused to run because create_all had already made the tables it wanted to
+# create. Deploying schema-dependent code with no schema step is the bug.
+#
+# `&&` is deliberate — a failed migration must abort the boot. On Render that
+# fails the DEPLOY rather than taking the site down: the previous version keeps
+# serving until the migration is fixed. Fail-fast here is the safe direction.
+#
+# Safe to run on every boot: each migration is guarded by an inspector check
+# (see alembic/versions/aa0t1u2v3w4x), so re-running against an up-to-date or
+# create_all-drifted database is a no-op.
+#
+# NOTE: assumes a single instance (Render numInstances=1). If this service is
+# ever scaled out, move the migration to a release/pre-deploy step so two
+# containers cannot race each other applying the same revision.
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
