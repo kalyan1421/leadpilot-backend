@@ -41,13 +41,27 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("leads", sa.Column("client_since", sa.DateTime(timezone=True), nullable=True))
-    op.create_index("ix_leads_client_since", "leads", ["client_since"])
+    # Idempotent by necessity: app/main.py calls Base.metadata.create_all() at
+    # startup, so on any environment where the API has already booted with these
+    # models present, the TABLES exist while alembic_version does not know it.
+    # (create_all creates tables but never ALTERs an existing one, which is
+    # exactly why leads.client_since was missing in production on 2026-09-07
+    # while org_services already existed.) Same guard pattern as
+    # u4n5o6p7q8r9_add_capture_telemetry.
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+
+    if "client_since" not in {c["name"] for c in inspector.get_columns("leads")}:
+        op.add_column("leads", sa.Column("client_since", sa.DateTime(timezone=True), nullable=True))
+
+    if "ix_leads_client_since" not in {i["name"] for i in sa.inspect(bind).get_indexes("leads")}:
+        op.create_index("ix_leads_client_since", "leads", ["client_since"])
 
     # COALESCE order matters: closed_at is the honest "when the deal was won"
     # timestamp; updated_at is only a fallback for rows closed before closed_at
     # was tracked. Archived (soft-deleted) leads are backfilled too — restoring
     # one must not silently lose the fact that they were a customer.
+    # Safe to re-run: the WHERE clause skips rows already set.
     op.execute(
         """
         UPDATE leads
@@ -56,7 +70,6 @@ def upgrade() -> None:
            AND client_since IS NULL
         """
     )
-
 
 def downgrade() -> None:
     op.drop_index("ix_leads_client_since", table_name="leads")
