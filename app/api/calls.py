@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta
 from functools import lru_cache
+from dataclasses import dataclass
+from enum import Enum
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File, Form, BackgroundTasks
@@ -1402,10 +1404,34 @@ def _gather_contact_calls(contact_key: str, db: Session, org_id: Optional[str] =
     for c, la in rows:
         if contact_key_from_call_id(c.call_id) != contact_key:
             continue
+        # "MM:SS" of the last transcript turn ~= how long the call ran. Derived
+        # the same way get_call_header does it, because AudioCall has no
+        # duration column — there is no more honest number available, and
+        # inventing one here would make the two screens disagree.
+        turns = (c.transcript or {}).get("turns", []) if isinstance(c.transcript, dict) else []
+        duration_label = turns[-1].get("timestamp") if turns else None
+
         out.append({
             "call_id": c.call_id,
             "timestamp": c.timestamp.isoformat() if c.timestamp else None,
+            # Whether there is actually a recording to play. The lead-detail
+            # and call-detail screens use this to show a player only where one
+            # exists, instead of offering playback that 404s — a row can carry
+            # analysis with no reachable audio (see the local:// note in
+            # download_audio).
+            "has_audio": bool(c.audio_file_url),
+            "duration_label": duration_label,
+            "capture_source": c.capture_source,
+            "telecaller_id": c.telecaller_id,
             "analysis": {
+                # "completed" | "not_relevant". The gatherer deliberately
+                # includes not-relevant calls — they genuinely happened and
+                # belong in the history — but they are explicitly NOT meant to
+                # contribute to scoring, so callers must be able to tell the
+                # two apart instead of rendering a not-relevant call's score as
+                # though the AI stood behind it.
+                "status": la.status,
+                "relevance_reason": la.relevance_reason,
                 "lead_verdict": la.lead_verdict,
                 "bant_score": la.bant_score,
                 "bant_breakdown": la.bant_breakdown,
@@ -1418,6 +1444,108 @@ def _gather_contact_calls(contact_key: str, db: Session, org_id: Optional[str] =
             },
         })
     return out
+
+
+def _latest_call_block(
+    calls: List[Dict[str, Any]], db: Session, org_id: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """The newest analysed call for a contact, with its FULL analysis — what
+    the Lead Detail screens render directly under the lead's own details
+    (recording + "what the AI heard on the last call").
+
+    Returned inline with lead detail so that screen is one round-trip instead
+    of three (detail -> pick newest call -> fetch its analysis -> fetch its
+    score). `calls` is `_gather_contact_calls` output, which is oldest-first,
+    so the newest is simply the last element.
+
+    Returns None when the contact has no analysed call yet. The UI omits the
+    whole section in that case rather than rendering an empty player — same
+    contract lead detail already honours for a missing memory bubble or
+    follow-up.
+    """
+    from app.models import LeadAnalysis
+
+    # Skip calls the analyser marked not relevant. This section shows what the
+    # AI heard — headline, key points, objections — and for a wrong-number call
+    # there is nothing meaningful to show; surfacing it as "the latest call"
+    # would also bury the last real conversation. It still appears in the
+    # touchpoint history, which is where "this call happened" belongs.
+    relevant = [c for c in calls if c["analysis"]["status"] != "not_relevant"]
+    if not relevant:
+        return None
+
+    newest = relevant[-1]
+    # _gather_contact_calls carries the common fields; key_points/next_steps/
+    # agent_debrief are only needed for this one call, so they're fetched here
+    # rather than loaded for every call in the history.
+    la = (
+        db.query(LeadAnalysis)
+        .filter(LeadAnalysis.call_id == newest["call_id"])
+        .first()
+    )
+    summary = newest["analysis"]["call_summary"] or {}
+
+    return {
+        "call_id": newest["call_id"],
+        "timestamp": newest["timestamp"],
+        "has_audio": newest["has_audio"],
+        "duration_label": newest["duration_label"],
+        "capture_source": newest["capture_source"],
+        "score": newest["analysis"]["bant_score"],
+        "lead_verdict": newest["analysis"]["lead_verdict"],
+        "sentiment_label": newest["analysis"]["sentiment_label"],
+        "bant_breakdown": newest["analysis"]["bant_breakdown"],
+        "entities": newest["analysis"]["entities"],
+        # The structured summary object, passed through whole — the timeline
+        # above only takes its `headline`, but this section shows the key
+        # moments, objections and commitments too.
+        "call_summary": summary,
+        "headline": summary.get("headline"),
+        "key_points": (la.key_points if la else None) or [],
+        "next_steps": (la.next_steps if la else None) or [],
+    }
+
+
+def _latest_call_block_from_history(
+    history_analyses: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Same block as _latest_call_block, built from _all_analyses_by_contact
+    rows instead of _gather_contact_calls rows.
+
+    Two builders exist because the founder and mobile lead-detail endpoints
+    read call history through different helpers (the mobile one applies
+    per-telecaller scoping and a wider status filter). They deliberately emit
+    the IDENTICAL shape so the two Lead Detail screens can't drift into
+    showing different things about the same call — that shape is the contract,
+    and the tests assert both against it.
+
+    `history_analyses` is oldest-first, so the newest is the last element.
+    """
+    # Same not-relevant skip as _latest_call_block — the two surfaces must
+    # agree on which call is "the latest".
+    relevant = [a for a in history_analyses if a.get("status") != "not_relevant"]
+    if not relevant:
+        return None
+
+    newest = relevant[-1]
+    summary = newest.get("call_summary") or {}
+
+    return {
+        "call_id": newest["call_id"],
+        "timestamp": newest.get("timestamp"),
+        "has_audio": newest.get("has_audio", False),
+        "duration_label": newest.get("duration_label"),
+        "capture_source": newest.get("capture_source"),
+        "score": newest.get("bant_score"),
+        "lead_verdict": newest.get("lead_verdict"),
+        "sentiment_label": newest.get("sentiment_label"),
+        "bant_breakdown": newest.get("bant_breakdown"),
+        "entities": newest.get("entities"),
+        "call_summary": summary,
+        "headline": summary.get("headline") if isinstance(summary, dict) else None,
+        "key_points": newest.get("key_points") or [],
+        "next_steps": newest.get("next_steps") or [],
+    }
 
 
 async def _rebuild_memory_for_call(call_id: str, db: Session) -> Optional[Dict[str, Any]]:
@@ -1740,6 +1868,23 @@ def _all_analyses_by_contact(
             "sentiment_score": sentiment_score(la.sentiment_arc or []),  # for the per-call trend
             "sentiment_label": call_sentiment_label(la.sentiment_arc or []),  # positive/neutral/negative/None
             "capture_source": call.capture_source,
+            # Whether a recording actually exists for this call, so the mobile
+            # call history can show a play button only where there's something
+            # to play rather than offering playback that 404s.
+            "has_audio": bool(call.audio_file_url),
+            # "MM:SS" of the last transcript turn ~= call length. Derived, not
+            # stored — AudioCall has no duration column, and this is the same
+            # derivation get_call_header and _gather_contact_calls use, so the
+            # screens can't disagree about how long a call was.
+            "duration_label": (
+                (call.transcript or {}).get("turns", [])[-1].get("timestamp")
+                if isinstance(call.transcript, dict) and (call.transcript or {}).get("turns")
+                else None
+            ),
+            "call_summary": la.call_summary,
+            "key_points": la.key_points,
+            "bant_breakdown": la.bant_breakdown,
+            "entities": la.entities,
         })
     return grouped
 
@@ -1935,10 +2080,23 @@ async def get_inbox(
             L.contact_key, analyses, name=L.name, phone=L.phone, source=L.source,
             lead_status=L.status, created_at=L.created_at,
         )
+        # Customer status, merged onto the card rather than passed through
+        # lead_card() — that helper is a pure scoring/presentation function
+        # shared with paths that have no Lead row at all (step 2 below), so it
+        # has no business knowing about client_since.
+        by_key[L.contact_key]["is_client"] = L.client_since is not None
+        by_key[L.contact_key]["client_since"] = (
+            L.client_since.isoformat() if L.client_since else None
+        )
     # 2. Calls that have no Lead row (legacy / imported demo data).
     for key, analyses in grouped.items():
         if key not in by_key:
             by_key[key] = lead_card(key, analyses, name=key.replace("_", " ").title())
+            # No Lead row means no client_since to read — say "not a client"
+            # explicitly so every card carries the same keys and the app never
+            # has to branch on a missing field.
+            by_key[key]["is_client"] = False
+            by_key[key]["client_since"] = None
 
     cards = sorted(by_key.values(), key=lambda c: c["lead_score"], reverse=True)
     header = inbox_header(cards)
@@ -2130,6 +2288,198 @@ async def dedupe_lead(
     }
 
 
+
+# ---------------------------------------------------------------------------
+# Shared lead-creation core
+# ---------------------------------------------------------------------------
+#
+# Extracted so POST /api/leads (one lead, from a form) and the bulk importer
+# (hundreds of rows, from a spreadsheet) apply the SAME rules: phone
+# normalisation and the 10-digit floor, the duplicate check, archived-lead
+# revival, assignment, and provenance stamping. Two copies of this would drift
+# on the first change, and the failure mode is silent — an import quietly
+# creating duplicates the single-lead path would have rejected.
+#
+# It returns an outcome instead of raising, because the importer needs to
+# report per-row statuses rather than abort on the first bad row.
+# `create_lead` translates those outcomes into the HTTP errors it has always
+# returned.
+
+
+class LeadCreateStatus(str, Enum):
+    CREATED = "created"
+    RESTORED = "restored"     # an archived lead for this number was revived
+    DUPLICATE = "duplicate"   # an active lead already holds this number
+    INVALID = "invalid"       # missing name, or an unusable phone number
+
+
+@dataclass
+class LeadCreateResult:
+    status: LeadCreateStatus
+    lead: Optional[Any] = None
+    contact_key: Optional[str] = None
+    error: Optional[str] = None
+    # On DUPLICATE, who already holds the number — the caller decides whether
+    # to surface it (the form does; the importer shows it in the review grid).
+    existing_name: Optional[str] = None
+    existing_contact_key: Optional[str] = None
+    owner_name: Optional[str] = None
+    # Set when this row caused a lead to be assigned to someone other than the
+    # actor, so the caller can notify — ONE push per telecaller for an import,
+    # rather than one per lead.
+    notify_user_id: Optional[str] = None
+
+
+def _create_lead_row(
+    db: Session,
+    org_id: str,
+    actor,
+    *,
+    name: str,
+    phone: str,
+    reason: Optional[str] = None,
+    source: Optional[str] = None,
+    assigned_to: Optional[str] = None,
+    commit: bool = True,
+) -> LeadCreateResult:
+    """Create (or revive) one lead. See the module note above.
+
+    `assigned_to` must already be validated by the caller — this does not
+    re-check that the id is an active telecaller in the org, because the
+    importer validates it once for a whole batch instead of per row. Pass None
+    to fall back to self-assignment (telecaller actor) or round-robin.
+
+    `commit=False` lets the importer flush many rows inside one transaction;
+    it still flushes so a duplicate inside the SAME file is caught by the
+    unique constraint rather than slipping through the pre-check.
+    """
+    import uuid as _uuid
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models import Lead, User
+    from app.utils.memory_bubble import normalize_phone
+
+    name = (name or "").strip()
+    if not name:
+        return LeadCreateResult(LeadCreateStatus.INVALID, error="Name is required")
+
+    raw_phone = (phone or "").strip()
+    if not raw_phone:
+        return LeadCreateResult(LeadCreateStatus.INVALID, error="Phone number is required")
+    contact_key = normalize_phone(raw_phone)
+    if len(contact_key) < 10:
+        return LeadCreateResult(
+            LeadCreateStatus.INVALID,
+            error="Enter a valid phone number (at least 10 digits).",
+        )
+
+    existing = find_lead_by_phone(db, org_id, raw_phone, include_deleted=True)
+    if existing is not None and existing.deleted_at is None:
+        owner = (
+            db.query(User).filter(User.id == existing.assigned_to).first()
+            if existing.assigned_to
+            else None
+        )
+        return LeadCreateResult(
+            LeadCreateStatus.DUPLICATE,
+            existing_name=existing.name or "A lead",
+            existing_contact_key=existing.contact_key,
+            owner_name=owner.name if owner else None,
+        )
+
+    if assigned_to is None:
+        assigned_to = (
+            actor.id
+            if getattr(actor, "role", None) == "telecaller"
+            else _pick_telecaller_for_assignment(db, org_id)
+        )
+
+    notify = assigned_to if assigned_to and assigned_to != actor.id else None
+
+    if existing is not None:
+        # Archived lead for this number — revive it rather than insert a
+        # duplicate, so every call, transcript and memory bubble already keyed
+        # to its contact_key stays attached to the person.
+        existing.deleted_at = None
+        existing.deleted_by = None
+        existing.name = name
+        existing.phone = raw_phone
+        existing.reason = reason or existing.reason
+        existing.source = source or existing.source
+        existing.status = "new"
+        existing.pipeline_stage = "New"
+        existing.assigned_to = assigned_to
+        existing.created_by = actor.id
+        existing.created_by_role = actor.role
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+        return LeadCreateResult(
+            LeadCreateStatus.RESTORED,
+            lead=existing,
+            contact_key=existing.contact_key,
+            notify_user_id=notify,
+        )
+
+    lead = Lead(
+        id=str(_uuid.uuid4()),
+        contact_key=contact_key,
+        name=name,
+        phone=raw_phone,
+        reason=reason,
+        source=source,
+        status="new",
+        org_id=org_id,
+        assigned_to=assigned_to,
+        created_by=actor.id,
+        created_by_role=actor.role,
+    )
+    db.add(lead)
+    try:
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        # Two writes for the same (org_id, contact_key) can both pass the
+        # pre-check above and race to INSERT; the loser hits
+        # uq_leads_org_contact_key. Inside an import this also catches the same
+        # number appearing twice in one file.
+        clash = (
+            db.query(Lead)
+            .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
+            .first()
+        )
+        if clash:
+            return LeadCreateResult(
+                LeadCreateStatus.DUPLICATE,
+                existing_name=clash.name or "A lead",
+                existing_contact_key=clash.contact_key,
+            )
+        logger.error(
+            "create_lead IntegrityError (org=%s assigned_to=%s contact_key=%s): %s",
+            org_id, assigned_to, contact_key, getattr(exc, "orig", exc),
+        )
+        return LeadCreateResult(
+            LeadCreateStatus.INVALID,
+            error=(
+                "Could not save lead due to a data integrity error. Your account may be "
+                "out of sync with the database — log out and back in, and if it persists "
+                "the org/user records need reseeding."
+            ),
+        )
+
+    return LeadCreateResult(
+        LeadCreateStatus.CREATED,
+        lead=lead,
+        contact_key=contact_key,
+        notify_user_id=notify,
+    )
+
+
 @intel_router.post("/leads", status_code=status.HTTP_201_CREATED)
 async def create_lead(
     payload: Dict[str, Any],
@@ -2140,70 +2490,24 @@ async def create_lead(
     Create a lead (the 'Save Lead' action). Appears in the inbox immediately as
     'New'.
 
-    Phone is REQUIRED and is the identity of the lead. It used to be optional,
-    which meant a name-only lead fell back to a name slug for its contact_key —
-    and a name slug cannot dedupe ("Rakesh S." and "Rakesh Sharma" are the same
-    person and two rows), cannot attach a later call recording, and cannot be
-    dialled. Every real lead has a number; requiring it is what makes the
-    duplicate rule below enforceable at all.
-
-    A number already in the org is REJECTED with 409 rather than silently
-    returning the existing row. The old idempotent-merge behaviour quietly
-    discarded the new enquiry's reason/source and told the caller nothing, so
-    two telecallers working the same number both believed they had saved it.
+    The rules live in `_create_lead_row` — phone is REQUIRED and is the lead's
+    identity, a number already in the org is REJECTED with 409 rather than
+    silently merged, and an ARCHIVED lead for that number is revived in place
+    so its call history isn't stranded. This endpoint's job is to validate the
+    requested owner, then translate that helper's outcome into HTTP.
 
     Auth required — org_id and provenance are always stamped from the caller's
     own identity, never from the payload.
     """
-    import uuid as _uuid
-    from sqlalchemy.exc import IntegrityError
-    from app.models import Lead, User
-    from app.utils.memory_bubble import normalize_phone
-
-    name = (payload.get("name") or "").strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="name is required")
-
-    raw_phone = (payload.get("phone") or "").strip()
-    if not raw_phone:
-        raise HTTPException(status_code=400, detail="phone is required")
-    contact_key = normalize_phone(raw_phone)
-    # normalize_phone strips country/trunk prefixes and non-digits; anything
-    # under 10 digits left after that is a typo or a landline fragment, not a
-    # number the telecaller can call back or that a recording can key against.
-    if len(contact_key) < 10:
-        raise HTTPException(
-            status_code=400,
-            detail="Enter a valid phone number (at least 10 digits).",
-        )
+    from app.models import User
 
     org_id = current_user.org_id
 
-    # Hard duplicate rule. include_deleted=True so an ARCHIVED lead for this
-    # number is revived below instead of either 409-ing (which would make an
-    # archived number permanently un-addable) or spawning a second row that
-    # splits the contact's call history across two leads.
-    existing = find_lead_by_phone(db, org_id, raw_phone, include_deleted=True)
-    if existing is not None and existing.deleted_at is None:
-        owner = (
-            db.query(User).filter(User.id == existing.assigned_to).first()
-            if existing.assigned_to
-            else None
-        )
-        owner_note = f" It is assigned to {owner.name}." if owner else " It is currently unassigned."
-        raise HTTPException(
-            status_code=409,
-            detail=f"{existing.name or 'A lead'} already exists with this phone number.{owner_note}",
-            headers={"X-Lead-Contact-Key": existing.contact_key},
-        )
-
     # LEAD_ASSIGNMENT_SPEC P0-1: a telecaller creating a lead remains its
-    # owner (self-assignment, as today). A founder/ad_manager (or any future
-    # role) creating a lead on behalf of the team must NOT become its
-    # telecaller owner — that would make it invisible to every actual
-    # telecaller once P0-2 scoping is live. They may now name the telecaller
-    # explicitly (the founder web "Add Lead" form's Assign-to dropdown);
-    # round-robin remains the fallback when they don't.
+    # owner. A founder/ad_manager creating one on behalf of the team must NOT
+    # become its telecaller owner; they may name one explicitly (the founder
+    # web "Add Lead" form's Assign-to dropdown), and round-robin is the
+    # fallback when they don't.
     requested_owner = (payload.get("assigned_to") or "").strip() or None
     if requested_owner and current_user.role == "telecaller":
         # A telecaller handing their own lead to a teammate is a reassignment,
@@ -2226,117 +2530,57 @@ async def create_lead(
                 status_code=422,
                 detail="assigned_to must be an active telecaller on this organisation",
             )
-        assigned_to = owner.id
-    elif current_user.role == "telecaller":
-        assigned_to = current_user.id
-    else:
-        assigned_to = _pick_telecaller_for_assignment(db, org_id)
 
-    if existing is not None:
-        # Archived lead for this same number — revive it rather than insert a
-        # duplicate. Reusing the row keeps every call, transcript and memory
-        # bubble already keyed to its contact_key attached to the person, which
-        # a fresh row would strand. It re-enters the pipeline as a new enquiry:
-        # cleared delete markers, stage back to New, fresh assignment and fresh
-        # provenance (whoever re-added it is now its creator of record).
-        existing.deleted_at = None
-        existing.deleted_by = None
-        existing.name = name
-        existing.phone = raw_phone
-        existing.reason = payload.get("reason") or existing.reason
-        existing.source = payload.get("source") or existing.source
-        existing.status = "new"
-        existing.pipeline_stage = "New"
-        existing.assigned_to = assigned_to
-        existing.created_by = current_user.id
-        existing.created_by_role = current_user.role
-        db.commit()
-        logger.info(
-            "lead.restored id=%s org_id=%s by_user=%s assigned_to=%s",
-            existing.id, org_id, current_user.id, assigned_to,
-        )
-        if assigned_to and assigned_to != current_user.id:
-            await asyncio.to_thread(
-                send_push_to_user,
-                db, assigned_to,
-                title="New lead assigned",
-                body=f"{name} has been assigned to you",
-                data={"type": "lead_assigned", "lead_id": existing.id},
-            )
-        return {
-            "contact_key": existing.contact_key,
-            "name": name,
-            "status": "new",
-            "display_id": lead_display_id(current_user.organization.slug, existing.id),
-            "created": True,
-            "restored": True,
-        }
-
-    lead = Lead(
-        id=str(_uuid.uuid4()),
-        contact_key=contact_key,
-        name=name,
-        phone=raw_phone,
+    result = _create_lead_row(
+        db, org_id, current_user,
+        name=payload.get("name") or "",
+        phone=payload.get("phone") or "",
         reason=payload.get("reason"),
         source=payload.get("source"),
-        status="new",
-        org_id=org_id,
-        assigned_to=assigned_to,
-        # Provenance: who put this lead in, and in what capacity at the time.
-        created_by=current_user.id,
-        created_by_role=current_user.role,
+        assigned_to=requested_owner,
     )
-    db.add(lead)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        # Two "Save Lead" requests for the same (org_id, contact_key) can both
-        # pass the duplicate check above and race to INSERT; the loser hits the
-        # uq_leads_org_contact_key unique constraint. The winner's row is the
-        # real duplicate the caller must be told about — same 409 as above, so
-        # the race and the ordinary case are indistinguishable to the client.
-        existing = (
-            db.query(Lead)
-            .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
-            .first()
-        )
-        if existing:
-            raise HTTPException(
-                status_code=409,
-                detail=f"{existing.name or 'A lead'} already exists with this phone number.",
-                headers={"X-Lead-Contact-Key": existing.contact_key},
-            )
-        # Not a duplicate — most likely a stale org_id/assigned_to foreign key
-        # (e.g. the caller's org/user row was dropped in a DB reseed). Log the
-        # real DB error and surface a clear 409 instead of an opaque 500.
-        logger.error(
-            "create_lead IntegrityError (org=%s assigned_to=%s contact_key=%s): %s",
-            org_id, assigned_to, contact_key, getattr(exc, "orig", exc),
+
+    if result.status is LeadCreateStatus.INVALID:
+        raise HTTPException(status_code=400, detail=result.error)
+
+    if result.status is LeadCreateStatus.DUPLICATE:
+        owner_note = (
+            f" It is assigned to {result.owner_name}."
+            if result.owner_name
+            else " It is currently unassigned."
         )
         raise HTTPException(
             status_code=409,
-            detail="Could not save lead due to a data integrity error. Your account may be out of sync with the database — log out and back in, and if it persists the org/user records need reseeding.",
+            detail=f"{result.existing_name} already exists with this phone number.{owner_note}",
+            headers={"X-Lead-Contact-Key": result.existing_contact_key or ""},
         )
-    if assigned_to and assigned_to != current_user.id:
+
+    lead = result.lead
+    restored = result.status is LeadCreateStatus.RESTORED
+    if restored:
+        logger.info(
+            "lead.restored id=%s org_id=%s by_user=%s assigned_to=%s",
+            lead.id, org_id, current_user.id, lead.assigned_to,
+        )
+    if result.notify_user_id:
         # messaging.send() is a blocking HTTPS round-trip to Google — called
         # straight from this async handler it parks the whole event loop for
         # every other request in flight. Same to_thread offload the LLM calls
         # in this file already use.
         await asyncio.to_thread(
             send_push_to_user,
-            db, assigned_to,
+            db, result.notify_user_id,
             title="New lead assigned",
-            body=f"{name} has been assigned to you",
+            body=f"{lead.name} has been assigned to you",
             data={"type": "lead_assigned", "lead_id": lead.id},
         )
     return {
-        "contact_key": contact_key,
-        "name": name,
+        "contact_key": result.contact_key,
+        "name": lead.name,
         "status": "new",
         "display_id": lead_display_id(current_user.organization.slug, lead.id),
         "created": True,
-        "restored": False,
+        "restored": restored,
     }
 
 
@@ -2457,6 +2701,10 @@ async def get_lead_detail_for_telecaller(
             # telecaller going through the app's Call button — the app badges
             # those so a call that appeared on its own is explainable.
             "capture_source": a.get("capture_source"),
+            # Recording availability + length, so the app's call history can
+            # offer playback only where a recording actually exists.
+            "has_audio": a.get("has_audio", False),
+            "duration_label": a.get("duration_label"),
         }
         for a in reversed(history_analyses)
     ]
@@ -2483,6 +2731,16 @@ async def get_lead_detail_for_telecaller(
         # provenance was tracked — the app renders nothing rather than guessing.
         "created_by_name": creator.name if creator else None,
         "created_by_role": lead_row.created_by_role if lead_row else None,
+        # Customer status — see Lead.client_since. Independent of
+        # pipeline_stage, so a reopened deal still reads as a client.
+        "is_client": bool(lead_row and lead_row.client_since),
+        "client_since": (
+            lead_row.client_since.isoformat() if lead_row and lead_row.client_since else None
+        ),
+        # Newest analysed call in full, so the app's Lead Detail screen can
+        # show the recording and that call's AI analysis inline without
+        # another round-trip. None when nothing is analysed yet.
+        "latest_call": _latest_call_block_from_history(history_analyses),
     }
 
 

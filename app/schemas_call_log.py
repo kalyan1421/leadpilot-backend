@@ -35,6 +35,12 @@ class CallLogEntryResponse(BaseModel):
     called_at: datetime
     lead_id: Optional[str] = None
     audio_call_id: Optional[str] = None
+    # Whether a RECORDING actually exists for this call, as opposed to merely
+    # having an audio_call_id. The two differ: a call can be linked to an
+    # AudioCall row that carries analysis but no reachable audio, and the
+    # mobile call list uses this to show a play affordance only where there is
+    # something to play.
+    has_audio: bool = False
 
     class Config:
         from_attributes = True

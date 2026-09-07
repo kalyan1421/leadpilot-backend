@@ -10,6 +10,11 @@ class FollowUpCreate(BaseModel):
     lead_id: Optional[str] = None
     note: Optional[str] = None
     due_at: datetime
+    # Whose queue this lands in. Omitted by the telecaller app, which only ever
+    # schedules its own work; set by the founder dashboard when it books a task
+    # for someone else (a client recall on a lead the founder doesn't own).
+    # Restricted to founder/admin callers in the endpoint.
+    telecaller_id: Optional[str] = None
 
 
 class FollowUpUpdate(BaseModel):

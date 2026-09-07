@@ -76,6 +76,11 @@ class AlertConfig(BaseModel):
     # Team Health board (Active/Break/Inactive) idle thresholds, in minutes.
     break_threshold_min: Optional[int] = Field(None, ge=1, le=180)
     inactive_threshold_min: Optional[int] = Field(None, ge=1, le=480)
+    # Days since a client's last visit before they're "due for recall" — the
+    # clinic question of "who hasn't been back?". Lives in this blob rather
+    # than its own column so it needs no migration and is tuned alongside the
+    # other thresholds.
+    recall_days: Optional[int] = Field(None, ge=7, le=730)
 
 
 class OrgProfileRequest(BaseModel):

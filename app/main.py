@@ -15,8 +15,10 @@ from app.api.auth import router as auth_router
 from app.api.call_log import router as call_log_router
 from app.api.calls import router as calls_router
 from app.api.calls import intel_router
+from app.api.client_records import services_router, visits_router
 from app.api.dashboard import router as dashboard_router
 from app.api.follow_ups import router as follow_ups_router
+from app.api.lead_import import router as lead_import_router
 from app.api.team import router as team_router
 from app.api.telemetry import router as telemetry_router
 from app.config import settings
@@ -71,6 +73,17 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(calls_router)
 app.include_router(intel_router)
+# Before dashboard_router for the same registration-order reason as above:
+# this mounts under /api/leads/import/*, and dashboard's GET /leads/{lead_id}
+# is a wildcard at the same prefix. The shapes don't currently overlap (its
+# routes are deeper than one segment), but relying on that would make any
+# future /api/leads/{x} route silently shadow the importer.
+app.include_router(lead_import_router)
+# Before dashboard_router for the same registration-order reason: visits_router
+# mounts /api/leads/{id}/visits, and dashboard's GET /leads/{lead_id} is a
+# wildcard at the same prefix.
+app.include_router(visits_router)
+app.include_router(services_router)
 app.include_router(dashboard_router)
 app.include_router(team_router)
 app.include_router(attendance_router)

@@ -45,6 +45,10 @@ _ALERT_DEFAULTS = {
     "quality_floor": 40,
     "break_threshold_min": 15,
     "inactive_threshold_min": 45,
+    # ~3 months without a visit before a client is due a recall. A starting
+    # point for a clinic, tunable per org — hair and skin treatment cycles
+    # differ a lot.
+    "recall_days": 90,
 }
 
 
@@ -95,6 +99,45 @@ async def get_leads_board(
     leads = db.query(Lead).filter(Lead.org_id == current_user.org_id).all()
     now = datetime.now(timezone.utc)
 
+    # Visit totals per client, in ONE grouped query rather than per row — the
+    # Clients page shows lifetime value and last visit, which is what turns it
+    # from a roster into a "who's due a recall?" list.
+    from sqlalchemy import func as _func
+
+    from app.models import ClientPackage, ClientVisit
+
+    visit_totals = {
+        lead_id: {"lifetime_value": total or 0, "last_visit_at": last}
+        for lead_id, total, last in db.query(
+            ClientVisit.lead_id,
+            _func.sum(ClientVisit.amount),
+            _func.max(ClientVisit.visited_at),
+        )
+        .filter(ClientVisit.org_id == current_user.org_id)
+        .group_by(ClientVisit.lead_id)
+    }
+
+    # Prepaid packages are money received too, and the client record screen
+    # counts them — so this has to as well, or the same customer shows two
+    # different lifetime values on two screens. The amount is banked once here
+    # and the sessions drawn from it carry no price, so nothing double-counts.
+    #
+    # A package does NOT touch last_visit_at: buying a block of sessions isn't
+    # attending one, and treating it as a visit would silence a recall for a
+    # client who paid and then never came in — the most important recall there
+    # is.
+    for lead_id, package_total in (
+        db.query(ClientPackage.lead_id, _func.sum(ClientPackage.amount))
+        .filter(ClientPackage.org_id == current_user.org_id)
+        .group_by(ClientPackage.lead_id)
+    ):
+        row = visit_totals.setdefault(lead_id, {"lifetime_value": 0, "last_visit_at": None})
+        row["lifetime_value"] += package_total or 0
+
+    alert_config = _alert_config(db, current_user.org_id)
+    recall_days = alert_config["recall_days"]
+    recall_cutoff = now - timedelta(days=recall_days)
+
     scores_by_contact = _latest_scores_by_contact(db, current_user.org_id)
     # Not just telecallers: `created_by` can be the founder or an ad_manager,
     # so a telecaller-only map would render the founder's own additions as
@@ -126,6 +169,10 @@ async def get_leads_board(
             "pipeline_stage": lead.pipeline_stage,
             "deal_value": lead.deal_value,
             "telecaller_name": telecallers.get(lead.assigned_to),
+            # The owner's id as well as their name, so a screen can act on the
+            # assignment (book a recall into that person's queue) and not just
+            # print it.
+            "assigned_to": lead.assigned_to,
             "days_stuck": max(0, days_stuck),
             # Who put this lead in the system, as opposed to who owns it.
             # created_by_role comes off the lead (a snapshot taken at creation)
@@ -135,10 +182,60 @@ async def get_leads_board(
             "created_by_name": org_users.get(lead.created_by),
             "created_by_role": lead.created_by_role,
             "created_at": lead.created_at.isoformat() if lead.created_at else None,
+            # Customer status, independent of pipeline_stage — a reopened deal
+            # is still a client. `is_client` is derived rather than stored so
+            # the two can never disagree.
+            "is_client": lead.client_since is not None,
+            "client_since": lead.client_since.isoformat() if lead.client_since else None,
+            # Zero/None rather than omitted, so the Clients page can say "no
+            # visits logged yet" instead of rendering a blank cell.
+            "lifetime_value": visit_totals.get(lead.id, {}).get("lifetime_value", 0),
+            "last_visit_at": (
+                visit_totals[lead.id]["last_visit_at"].isoformat()
+                if lead.id in visit_totals and visit_totals[lead.id]["last_visit_at"]
+                else None
+            ),
+            # "Has this client gone quiet?" — computed server-side so the rule
+            # and its threshold live in ONE place rather than being re-derived
+            # by every screen that asks.
+            #
+            # A client with no visits logged is NOT flagged: that's a
+            # record-keeping gap, not a customer who stopped coming, and
+            # conflating the two would bury the real recalls.
+            "recall_due": bool(
+                lead.client_since is not None
+                and lead.id in visit_totals
+                and visit_totals[lead.id]["last_visit_at"] is not None
+                and _aware(visit_totals[lead.id]["last_visit_at"]) < recall_cutoff
+            ),
         })
 
-    return {"stages": KANBAN_STAGES, "leads": out}
+    return {"stages": KANBAN_STAGES, "leads": out, "recall_days": recall_days}
 
+
+
+def _client_block(db: Session, lead: Lead) -> Dict[str, Any]:
+    """Visit history + totals for a client, inline with lead detail so the
+    Client tab needs no second request."""
+    from app.api.client_records import _visits_payload
+
+    return _visits_payload(db, lead)
+
+
+def _set_client_flag(lead: Lead, is_client: bool) -> Lead:
+    """Explicitly mark/unmark a lead as a customer.
+
+    Shared by the founder's lead-details edit and the telecaller's by-contact
+    endpoint so the two can't drift. Marking is idempotent — re-marking an
+    existing client keeps the original `client_since` rather than resetting
+    the date they became one.
+    """
+    if is_client:
+        if lead.client_since is None:
+            lead.client_since = datetime.now(timezone.utc)
+    else:
+        lead.client_since = None
+    return lead
 
 
 def _apply_stage_update(lead: Lead, body: Dict[str, Any]) -> Lead:
@@ -182,6 +279,11 @@ def _apply_stage_update(lead: Lead, body: Dict[str, Any]) -> Lead:
     # until it's closed again.
     if stage == "Closed Won":
         lead.closed_at = datetime.now(timezone.utc)
+        # Winning a deal makes them a customer. Only stamped when it isn't
+        # already set, so re-closing a reopened deal keeps the ORIGINAL date
+        # they became a client rather than resetting the relationship clock.
+        if lead.client_since is None:
+            lead.client_since = lead.closed_at
         deal_value = body.get("deal_value")
         if deal_value is not None:
             lead.deal_value = _validated_amount("deal_value", deal_value)
@@ -195,6 +297,12 @@ def _apply_stage_update(lead: Lead, body: Dict[str, Any]) -> Lead:
             lead.discount_pct = _validated_discount_pct(discount_pct)
     else:
         lead.closed_at = None
+        # client_since is deliberately NOT cleared here. Reopening a deal means
+        # the deal is back in play, not that the person stopped being a
+        # customer — and clearing it would also destroy the original
+        # became-a-client date with no way to recover it. Un-marking a client
+        # is a separate, explicit action (see set_lead_client / the is_client
+        # field on update_lead_details).
 
     return lead
 
@@ -365,6 +473,54 @@ async def update_lead_stage_by_contact(
     }
 
 
+@router.patch("/leads/by-contact/{contact_key}/client", status_code=status.HTTP_200_OK)
+async def set_lead_client_by_contact(
+    contact_key: str,
+    body: Dict[str, Any],
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark/unmark a lead as a customer from the mobile app.
+
+    Keyed by contact_key for the same reason update_lead_stage_by_contact is:
+    the Flutter app never sees the Lead.id UUID. The founder equivalent is the
+    `is_client` field on PATCH /leads/{id}/details — both route through
+    _set_client_flag so the two can't drift.
+
+    Per-telecaller scoped (LEAD_ASSIGNMENT_SPEC P0-2/P0-4): with strict scoping
+    on, a telecaller must not be able to flip the customer status of a lead
+    that isn't theirs just by knowing a contact_key. 404 rather than 403, so
+    the response doesn't confirm the lead exists — same as get_lead_detail.
+    """
+    from app.api.calls import _scoping_active
+
+    if "is_client" not in body or not isinstance(body["is_client"], bool):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="is_client must be true or false")
+
+    lead = (
+        db.query(Lead)
+        .filter(Lead.contact_key == contact_key, Lead.org_id == current_user.org_id)
+        .first()
+    )
+    if lead is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Lead not found")
+    if _scoping_active(current_user) and lead.assigned_to != current_user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Lead not found")
+
+    _set_client_flag(lead, body["is_client"])
+    db.commit()
+    db.refresh(lead)
+    logger.info(
+        "lead.client_flag lead_id=%s org_id=%s by_user=%s is_client=%s",
+        lead.id, current_user.org_id, current_user.id, lead.client_since is not None,
+    )
+    return {
+        "contact_key": lead.contact_key,
+        "is_client": lead.client_since is not None,
+        "client_since": lead.client_since.isoformat() if lead.client_since else None,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Telecaller performance
 # ---------------------------------------------------------------------------
@@ -421,7 +577,11 @@ def _compute_telecaller_metrics(
             a = analyses.get(c.call_id)
             if not a or not isinstance(a.agent_debrief, dict):
                 continue
-            ts = c.timestamp
+            # Normalise before comparing against the tz-aware bounds below.
+            # Postgres round-trips these aware, but SQLite (the test DB) and
+            # any legacy row without tzinfo come back naive, and comparing the
+            # two raises TypeError — the exact reason `_aware` exists.
+            ts = _aware(c.timestamp)
             if ts is None:
                 continue
             total = a.agent_debrief.get("total_score")
@@ -1640,7 +1800,7 @@ async def get_lead_detail(
 
         return await get_lead_detail_for_telecaller(lead_id, db, current_user)
 
-    from app.api.calls import _gather_contact_calls, _serialize_bubble
+    from app.api.calls import _gather_contact_calls, _latest_call_block, _serialize_bubble
     from app.models import FollowUp, MemoryBubble
 
     # Accepts either the board's own `id` (a UUID) or a `contact_key` — the
@@ -1680,6 +1840,13 @@ async def get_lead_detail(
             "timestamp": c["timestamp"],
             "lead_verdict": c["analysis"]["lead_verdict"],
             "score": c["analysis"]["bant_score"],
+            # A not-relevant call still shows in the thread, but its score is
+            # not a judgement about the lead — the UI says so rather than
+            # printing a number the analyser doesn't stand behind.
+            "analysis_status": c["analysis"]["status"],
+            "relevance_reason": c["analysis"]["relevance_reason"],
+            "has_audio": c["has_audio"],
+            "duration_label": c["duration_label"],
             # call_summary is the structured {headline, key_moments, objections_raised,
             # commitments_made, overall_tone} object (see CallSummary in lib/api.ts) —
             # the timeline just needs the one-line headline, not the full object.
@@ -1690,10 +1857,17 @@ async def get_lead_detail(
         }
         for c in reversed(calls)  # newest first, matching the timeline UI
     ]
+    # Not-relevant calls are excluded from the trend for the same reason the
+    # touchpoint table hides their score: the analyser explicitly does not
+    # stand behind it, so plotting it draws a dip in lead quality that never
+    # happened. They remain in `touchpoints` — the call still occurred.
+    scored_history_calls = [
+        c for c in calls
+        if c["analysis"]["bant_score"] is not None and c["analysis"]["status"] != "not_relevant"
+    ]
     score_history = [
         {"timestamp": c["timestamp"], "score": c["analysis"]["bant_score"]}
-        for c in calls
-        if c["analysis"]["bant_score"] is not None
+        for c in scored_history_calls
     ]
     latest_score = score_history[-1]["score"] if score_history else None
 
@@ -1749,7 +1923,20 @@ async def get_lead_detail(
         # tracked, and the UI says so rather than guessing.
         "created_by_name": creator.name if creator else None,
         "created_by_role": lead.created_by_role if lead else None,
+        # Customer status — see Lead.client_since. Independent of
+        # pipeline_stage, so a reopened deal still reads as a client.
+        "is_client": bool(lead and lead.client_since),
+        "client_since": lead.client_since.isoformat() if lead and lead.client_since else None,
+        # After-sale record: services given and visits attended. Null for a
+        # lead who isn't a client, so the Client tab simply doesn't exist for
+        # them rather than showing an empty one.
+        "client": _client_block(db, lead) if lead and lead.client_since else None,
         "touchpoints": touchpoints,
+        # The most recent analysed call, in full, so the screen can show the
+        # recording and that call's AI analysis directly under the lead's
+        # details without three more round-trips. None when nothing is
+        # analysed yet — the section is omitted rather than faked.
+        "latest_call": _latest_call_block(calls, db, current_user.org_id),
         "score_history": score_history,
         "memory": memory,
         "follow_up": (
@@ -1996,9 +2183,40 @@ async def update_lead_details(
     previous_assigned_to = lead.assigned_to
     requested_assigned_to = body.get("assigned_to") if "assigned_to" in body else previous_assigned_to
     editable = {"name", "phone", "reason", "source", "assigned_to", "deal_value"}
-    unknown = set(body.keys()) - editable
+    # When converting to a client, deal_value rides along with the stage move
+    # above (Closed Won owns it) — applying it again in the generic loop below
+    # would be harmless but redundant, and confusing to read.
+    converting = body.get("is_client") is True
+    # `is_client` is accepted but handled separately below: it's a boolean the
+    # caller sets, while the column behind it (client_since) is a timestamp, so
+    # it can't go through the generic setattr loop.
+    unknown = set(body.keys()) - editable - {"is_client"}
     if unknown:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Unsupported field(s): {sorted(unknown)}")
+
+    if "is_client" in body:
+        if not isinstance(body["is_client"], bool):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="is_client must be true or false")
+        _set_client_flag(lead, body["is_client"])
+
+        # Converting someone means the deal is won, so the stage follows —
+        # but ONLY forward. Routed through _apply_stage_update rather than
+        # assigning pipeline_stage directly, so closed_at, the deal value and
+        # the revenue figures stay consistent with every other way a lead
+        # reaches Closed Won; and _log_stage_change keeps the audit trail
+        # honest about who moved it and why.
+        #
+        # Un-marking a client deliberately does NOT move the stage back: the
+        # deal was still won, and reopening it is a separate, explicit action
+        # with its own note requirement.
+        if body["is_client"] and lead.pipeline_stage != "Closed Won":
+            previous_stage = lead.pipeline_stage
+            stage_body: Dict[str, Any] = {"stage": "Closed Won"}
+            if body.get("deal_value") is not None:
+                stage_body["deal_value"] = body["deal_value"]
+            _apply_stage_update(lead, stage_body)
+            _log_stage_change(db, lead, current_user, previous_stage, "Marked as a client")
+            _notify_stage_change(db, lead, current_user, previous_stage)
 
     if "assigned_to" in body and body["assigned_to"] is not None:
         owner = (
@@ -2021,6 +2239,8 @@ async def update_lead_details(
 
     for field in editable:
         if field in body:
+            if field == "deal_value" and converting:
+                continue
             setattr(lead, field, body[field])
 
     if requested_assigned_to != previous_assigned_to:
@@ -2052,6 +2272,9 @@ async def update_lead_details(
             data={"type": "lead_assigned", "lead_id": lead.id},
         )
     telecaller = db.query(User).filter(User.id == lead.assigned_to).first() if lead.assigned_to else None
+    # NOTE: this is deliberately a SUBSET of the lead-detail payload (no
+    # touchpoints/memory/latest_call) — callers merge these fields into what
+    # they already hold, or re-fetch. It is not a LeadDetail.
     return {
         "id": lead.id,
         "name": lead.name or lead.contact_key,
@@ -2061,12 +2284,73 @@ async def update_lead_details(
         "pipeline_stage": lead.pipeline_stage,
         "deal_value": lead.deal_value,
         "telecaller_name": telecaller.name if telecaller else None,
+        "is_client": lead.client_since is not None,
+        "client_since": lead.client_since.isoformat() if lead.client_since else None,
     }
 
 
 # ---------------------------------------------------------------------------
 # Telecaller performance detail (single telecaller)
 # ---------------------------------------------------------------------------
+
+
+def _call_duration_label(call) -> Optional[str]:
+    """"MM:SS" of the last transcript turn ~= how long the call ran.
+
+    AudioCall has no duration column, so this is the same derivation
+    get_call_header and _gather_contact_calls use — reusing it is what keeps
+    every screen quoting the SAME length for a call.
+    """
+    turns = (call.transcript or {}).get("turns", []) if isinstance(call.transcript, dict) else []
+    return turns[-1].get("timestamp") if turns else None
+
+
+def _leads_by_contact_key(db: Session, org_id: str, call_ids) -> Dict[str, Any]:
+    """{contact_key: Lead} for the contacts these calls belong to.
+
+    AudioCall has no lead FK — the link is `contact_key_from_call_id` — so this
+    resolves the whole page's calls in ONE query instead of a lookup per row.
+    """
+    from app.utils.memory_bubble import contact_key_from_call_id
+
+    keys = {contact_key_from_call_id(cid) for cid in call_ids}
+    if not keys:
+        return {}
+    return {
+        lead.contact_key: lead
+        for lead in db.query(Lead).filter(Lead.org_id == org_id, Lead.contact_key.in_(keys))
+    }
+
+
+def _call_row(call, analysis, leads_by_key: Dict[str, Any]) -> Dict[str, Any]:
+    """One call as every list on the Telecaller Detail page renders it.
+
+    Shared by Call Log / Best Calls / Needs Review (one tabbed section in the
+    UI) and the paginated call-log page, so a call can't describe itself
+    differently depending on which tab you found it in.
+    """
+    from app.utils.memory_bubble import contact_key_from_call_id
+
+    key = contact_key_from_call_id(call.call_id)
+    lead = leads_by_key.get(key)
+    debrief = analysis.agent_debrief if analysis and isinstance(analysis.agent_debrief, dict) else {}
+    total_score = debrief.get("total_score")
+    return {
+        "call_id": call.call_id,
+        "timestamp": call.timestamp.isoformat() if call.timestamp else None,
+        "duration_label": _call_duration_label(call),
+        # Who the call was with. Falls back to the contact_key (a phone number
+        # in production) rather than "Unknown" when no Lead row exists — a call
+        # can land before a lead is formally created.
+        "lead_id": lead.id if lead else None,
+        "lead_name": (lead.name if lead and lead.name else None) or key.replace("_", " ").title(),
+        "phone": (lead.phone if lead else None) or (key if key.isdigit() else None),
+        "lead_verdict": analysis.lead_verdict if analysis else None,
+        "total_score": total_score if isinstance(total_score, (int, float)) else None,
+        "has_audio": bool(call.audio_file_url),
+        "capture_source": call.capture_source,
+    }
+
 
 @router.get("/telecallers/performance/{telecaller_id}", status_code=status.HTTP_200_OK)
 async def get_telecaller_performance_detail(
@@ -2144,20 +2428,16 @@ async def get_telecaller_performance_detail(
         analyses_query = analyses_query.filter(AudioCall.timestamp < e)
     analyses = {a.call_id: a for a in analyses_query.all()}
 
-    scored_calls = []
-    for c in calls:
-        a = analyses.get(c.call_id)
-        if a is None or not isinstance(a.agent_debrief, dict):
-            continue
-        total_score = a.agent_debrief.get("total_score")
-        if not isinstance(total_score, (int, float)):
-            continue
-        scored_calls.append({
-            "call_id": c.call_id,
-            "timestamp": c.timestamp.isoformat() if c.timestamp else None,
-            "lead_verdict": a.lead_verdict,
-            "total_score": total_score,
-        })
+    # Resolve every call's lead in one query — the three lists below and the
+    # timeline all need the lead's name/number, and a per-row lookup would be
+    # an N+1 across the whole page.
+    leads_by_key = _leads_by_contact_key(db, current_user.org_id, [c.call_id for c in calls])
+
+    scored_calls = [
+        row
+        for row in (_call_row(c, analyses.get(c.call_id), leads_by_key) for c in calls)
+        if row["total_score"] is not None
+    ]
 
     best_calls = sorted(scored_calls, key=lambda c: c["total_score"], reverse=True)[:5]
     needs_review = sorted(scored_calls, key=lambda c: c["total_score"])[:5]
@@ -2167,14 +2447,9 @@ async def get_telecaller_performance_detail(
         key=lambda c: c.timestamp,
         reverse=True,
     )[:20]
-    timeline = [
-        {
-            "call_id": c.call_id,
-            "timestamp": c.timestamp.isoformat() if c.timestamp else None,
-            "lead_verdict": analyses[c.call_id].lead_verdict if c.call_id in analyses else None,
-        }
-        for c in timeline_calls
-    ]
+    # Same row shape as best/needs-review: these are three TABS over one list
+    # in the UI, so a call must describe itself identically in each.
+    timeline = [_call_row(c, analyses.get(c.call_id), leads_by_key) for c in timeline_calls]
 
     # Last 14 real calendar days, zero-filled — the chart's own fixed window,
     # independent of the start/end params above (those scope the summary
@@ -2214,15 +2489,40 @@ async def get_telecaller_performance_detail(
         )
         .all()
     )
-    leads_assigned = [
-        {
+    # "Has anyone actually called this lead recently?" is the question this list
+    # exists to answer, so each row carries its most recent call. Built from
+    # `calls` (already fetched) rather than a query per lead.
+    from app.utils.memory_bubble import contact_key_from_call_id
+
+    latest_by_key: Dict[str, Any] = {}
+    for c in calls:
+        if c.timestamp is None:
+            continue
+        key = contact_key_from_call_id(c.call_id)
+        current = latest_by_key.get(key)
+        if current is None or c.timestamp > current.timestamp:
+            latest_by_key[key] = c
+
+    now_for_leads = datetime.now(timezone.utc)
+    leads_assigned = []
+    for l in open_leads:
+        last = latest_by_key.get(l.contact_key)
+        last_analysis = analyses.get(last.call_id) if last else None
+        updated_at = _aware(l.updated_at or l.created_at)
+        leads_assigned.append({
             "id": l.id,
             "name": l.name or l.contact_key,
             "pipeline_stage": l.pipeline_stage,
             "deal_value": l.deal_value,
-        }
-        for l in open_leads
-    ]
+            "phone": l.phone,
+            "source": l.source,
+            "reason": l.reason,
+            "created_at": l.created_at.isoformat() if l.created_at else None,
+            "days_stuck": max(0, (now_for_leads - updated_at).days) if updated_at else 0,
+            # None when this telecaller has never called them — rendered as
+            # "No calls yet", which is the actionable state.
+            "last_call": _call_row(last, last_analysis, leads_by_key) if last else None,
+        })
 
     return {
         "id": telecaller.id,
@@ -2294,19 +2594,10 @@ async def get_telecaller_call_log(
         else {}
     )
 
-    items = [
-        {
-            "call_id": c.call_id,
-            "timestamp": c.timestamp.isoformat() if c.timestamp else None,
-            "lead_verdict": analyses[c.call_id].lead_verdict if c.call_id in analyses else None,
-            "total_score": (
-                analyses[c.call_id].agent_debrief.get("total_score")
-                if c.call_id in analyses and isinstance(analyses[c.call_id].agent_debrief, dict)
-                else None
-            ),
-        }
-        for c in calls
-    ]
+    # Same enriched row as the detail page's tabs, so "View all" doesn't drop
+    # the lead name / number / duration the founder was just looking at.
+    leads_by_key = _leads_by_contact_key(db, current_user.org_id, call_ids)
+    items = [_call_row(c, analyses.get(c.call_id), leads_by_key) for c in calls]
 
     return {"calls": items, "total": total, "skip": skip, "limit": limit}
 

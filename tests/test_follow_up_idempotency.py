@@ -75,3 +75,100 @@ def test_two_telecallers_scheduling_the_same_lead_at_the_same_time_both_get_thei
     res_b = client.post("/api/follow-ups", headers=headers_b, json={"note": "Call back", "due_at": due})
     assert res_a.status_code == 201 and res_b.status_code == 201
     assert res_a.json()["id"] != res_b.json()["id"], "the dedupe window must be per-telecaller, not global"
+
+
+# --- Assigning a follow-up to somebody else -------------------------------
+#
+# Added when the founder dashboard grew a "Schedule call" button on overdue
+# clients. Until then create_follow_up hard-wired telecaller_id to the caller,
+# so a founder pressing that button would have booked the task onto their own
+# list — a list the mobile app never shows and the web app has no screen for.
+# It had to become assignable, without letting a telecaller push work sideways
+# onto a colleague.
+
+
+def _telecaller_in(db_session, org_id, name="Priya"):
+    import uuid
+
+    from app.models import User
+    from app.utils.security import hash_password
+
+    u = User(
+        id=str(uuid.uuid4()), org_id=org_id, email=f"{uuid.uuid4().hex[:8]}@example.com",
+        hashed_password=hash_password("Pass1234!"), name=name, role="telecaller", is_active=True,
+    )
+    db_session.add(u)
+    db_session.commit()
+    return u
+
+
+def test_a_founder_can_book_a_follow_up_into_a_telecallers_queue(client, db_session):
+    founder = _register_founder(client)
+    headers = {"Authorization": f"Bearer {founder['access_token']}"}
+    tc = _telecaller_in(db_session, founder["user"]["org_id"])
+
+    due = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    res = client.post(
+        "/api/follow-ups",
+        headers=headers,
+        json={"note": "Recall — no visit in 4 months", "due_at": due, "telecaller_id": tc.id},
+    )
+    assert res.status_code == 201, res.text
+    assert res.json()["telecaller_id"] == tc.id
+
+    # And it must be in the telecaller's own queue, which is the whole point.
+    from app.utils.security import create_access_token
+
+    tc_headers = {
+        "Authorization": "Bearer "
+        + create_access_token({"sub": tc.id, "org_id": tc.org_id, "role": "telecaller"})
+    }
+    listed = client.get("/api/follow-ups", headers=tc_headers).json()["follow_ups"]
+    assert [f["note"] for f in listed] == ["Recall — no visit in 4 months"]
+
+    # ...and not on the founder's.
+    assert client.get("/api/follow-ups", headers=headers).json()["follow_ups"] == []
+
+
+def test_a_telecaller_cannot_push_work_onto_a_colleague(client, db_session):
+    from app.utils.security import create_access_token
+
+    founder = _register_founder(client)
+    org_id = founder["user"]["org_id"]
+    caller = _telecaller_in(db_session, org_id, name="Ravi")
+    colleague = _telecaller_in(db_session, org_id, name="Sana")
+
+    headers = {
+        "Authorization": "Bearer "
+        + create_access_token({"sub": caller.id, "org_id": org_id, "role": "telecaller"})
+    }
+    res = client.post(
+        "/api/follow-ups",
+        headers=headers,
+        json={
+            "due_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "telecaller_id": colleague.id,
+        },
+    )
+    assert res.status_code == 403, res.text
+
+
+def test_a_founder_cannot_assign_across_orgs(client, db_session):
+    founder_a = _register_founder(client, email="a@example.com")
+    founder_b = client.post(
+        "/api/auth/register",
+        json={"org_name": "Other", "name": "B", "email": "b@example.com", "password": "FounderPass123!"},
+    ).json()
+    outsider = _telecaller_in(db_session, founder_b["user"]["org_id"])
+
+    res = client.post(
+        "/api/follow-ups",
+        headers={"Authorization": f"Bearer {founder_a['access_token']}"},
+        json={
+            "due_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "telecaller_id": outsider.id,
+        },
+    )
+    # 404, not 403 — the same shape as a made-up id, so this can't be used to
+    # probe whether a user id exists in another org.
+    assert res.status_code == 404, res.text

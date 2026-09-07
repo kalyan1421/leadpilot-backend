@@ -37,8 +37,23 @@ class InviteMemberResponse(BaseModel):
 
 
 class UpdateMemberRequest(BaseModel):
+    """Every field is optional and only applied when present — a PATCH that
+    only flips `is_active` must not blank out the member's phone.
+
+    `name`/`email`/`phone` were missing entirely until now, which is why a
+    founder had no way to correct a teammate's details from the dashboard.
+    Note that `email` is the member's LOGIN identity (see auth.login), so
+    changing it changes how they sign in — the UI warns about that.
+    """
+
     role: Optional[str] = None
     is_active: Optional[bool] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=255)
+    email: Optional[EmailStr] = None
+    # Explicitly nullable: passing "" clears the stored number (normalised to
+    # None in the endpoint), which is the only way to free a phone number that
+    # was typed onto the wrong account.
+    phone: Optional[str] = Field(None, max_length=20)
 
 
 class SetPasswordRequest(BaseModel):

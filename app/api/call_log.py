@@ -18,9 +18,10 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
 from app.database import get_db
-from app.models import CallLog, Lead, User
+from app.models import AudioCall, CallLog, Lead, User
 from app.utils.notifications import add_notification
 from app.schemas_call_log import (
+    CallLogEntryResponse,
     CallLogListResponse,
     CallLogSyncRequest,
     CallLogSyncResponse,
@@ -173,4 +174,34 @@ async def list_call_log(
     rows = (
         query.order_by(CallLog.called_at.desc()).offset(skip).limit(limit).all()
     )
-    return CallLogListResponse(calls=rows, total=total)
+
+    # has_audio isn't a CallLog column — it's "the linked AudioCall actually has
+    # a recording". Resolved in ONE extra query over just this page's linked
+    # ids rather than per row, so a 200-entry page stays two queries total.
+    audio_ids = {r.audio_call_id for r in rows if r.audio_call_id}
+    with_audio: set = set()
+    if audio_ids:
+        with_audio = {
+            call_id
+            for (call_id,) in db.query(AudioCall.call_id).filter(
+                AudioCall.call_id.in_(audio_ids),
+                AudioCall.org_id == current_user.org_id,
+                AudioCall.audio_file_url.isnot(None),
+                AudioCall.audio_file_url != "",
+            )
+        }
+
+    calls = [
+        CallLogEntryResponse(
+            id=r.id,
+            phone=r.phone,
+            direction=r.direction,
+            duration_seconds=r.duration_seconds,
+            called_at=r.called_at,
+            lead_id=r.lead_id,
+            audio_call_id=r.audio_call_id,
+            has_audio=r.audio_call_id in with_audio,
+        )
+        for r in rows
+    ]
+    return CallLogListResponse(calls=calls, total=total)
