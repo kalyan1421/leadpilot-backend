@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -138,6 +139,16 @@ class AudioCall(Base):
     # number), or "manual_upload". Nullable: rows predating auto-detection have
     # no honest value to backfill, and a client that omits it still uploads fine.
     capture_source = Column(String(32), nullable=True, index=True)
+    # The lead this call belongs to. Set on upload; older rows backfilled by
+    # migration cc2v3w4x5y6z using the same call_id regex the read sites still
+    # use (`contact_key_from_call_id`). Until every reader switches to this FK,
+    # two different leads with the same name-slug share one contact_key — and
+    # therefore one memory. String, not Integer: leads.id is a uuid string.
+    # SET NULL, not CASCADE: a permanently deleted lead must not take its
+    # calls, transcripts and analyses with it.
+    lead_id = Column(
+        String(255), ForeignKey("leads.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -157,6 +168,11 @@ class AudioCall(Base):
     # treating each NULL as distinct, same as the app-level check today.
     __table_args__ = (
         UniqueConstraint("org_id", "content_hash", name="uq_audio_calls_org_content_hash"),
+        # Every list/aggregate in the founder dashboard is "this org, by date"
+        # or "this org, this lead"; the single-column ix_audio_calls_org_id
+        # leaves the second half as a sort/filter over the whole org.
+        Index("ix_audio_calls_org_created_at", "org_id", "created_at"),
+        Index("ix_audio_calls_org_lead_id", "org_id", "lead_id"),
     )
 
     # Relationships
@@ -323,7 +339,11 @@ class Lead(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
-    __table_args__ = (UniqueConstraint("org_id", "contact_key", name="uq_leads_org_contact_key"),)
+    __table_args__ = (
+        UniqueConstraint("org_id", "contact_key", name="uq_leads_org_contact_key"),
+        Index("ix_leads_org_pipeline_stage", "org_id", "pipeline_stage"),
+        Index("ix_leads_org_assigned_to", "org_id", "assigned_to"),
+    )
 
     def __repr__(self):
         return f"<Lead(contact_key='{self.contact_key}', name='{self.name}', status='{self.status}')>"
@@ -420,6 +440,8 @@ class FollowUp(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
+    __table_args__ = (Index("ix_follow_ups_org_due_at", "org_id", "due_at"),)
+
     def __repr__(self):
         return f"<FollowUp(id='{self.id}', due_at='{self.due_at}')>"
 
@@ -462,6 +484,7 @@ class CallLog(Base):
         UniqueConstraint(
             "telecaller_id", "device_call_id", name="uq_call_logs_telecaller_device_call"
         ),
+        Index("ix_call_logs_org_telecaller_called_at", "org_id", "telecaller_id", "called_at"),
     )
 
     def __repr__(self):

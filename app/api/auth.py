@@ -5,7 +5,7 @@ platform (web portals + mobile) — there is no separate NestJS auth service.
 import logging
 import re
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, AsyncIterator, Dict, Optional
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.db.tenancy import reset_current_org, set_current_org
 from app.ratelimit import limiter
 from app.models import Organization, User
 from app.schemas_auth import (
@@ -69,11 +70,23 @@ def _to_user_response(user: User) -> UserResponse:
     )
 
 
-def get_current_user(
+async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
     db: Session = Depends(get_db),
-) -> User:
-    """Shared dependency for any endpoint (auth or otherwise) that needs the caller's identity."""
+) -> AsyncIterator[User]:
+    """Shared dependency for any endpoint (auth or otherwise) that needs the caller's identity.
+
+    Also the ONE place the request's tenant is set (app/db/tenancy.py), from
+    the User row — never from the token's own org_id claim, so the two can't
+    disagree. It is `async` with `yield` on purpose: a sync dependency runs in
+    a threadpool with a COPY of the request context, so a contextvar set there
+    never reaches the endpoint (and the reset would fail with "created in a
+    different Context"). The async form runs in the request's own task, which
+    is what the endpoint, its threadpool offloads and its BackgroundTasks all
+    inherit from. The single PK lookup on the event loop is no different from
+    what every handler does today. The reset in `finally` is what makes a
+    leak between requests impossible.
+    """
     if credentials is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
     try:
@@ -84,30 +97,43 @@ def get_current_user(
     user = db.query(User).filter(User.id == payload.get("sub")).first()
     if user is None or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
-    return user
+    token = set_current_org(user.org_id)
+    try:
+        yield user
+    finally:
+        reset_current_org(token)
 
 
-def get_current_user_optional(
+async def get_current_user_optional(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
     db: Session = Depends(get_db),
-) -> Optional[User]:
+) -> AsyncIterator[Optional[User]]:
     """Same as get_current_user but returns None instead of 401 when no/invalid token.
 
     Needed on routes the Flutter app still calls anonymously (it doesn't send a bearer
     token yet — see [[leadpilot-supabase-flutter-plan]]). Lets those routes stamp
     org_id/telecaller_id when a caller *does* authenticate, without breaking the ones
-    that don't yet.
+    that don't yet. Sets the tenant only when a user resolves (see get_current_user
+    for why this is an async generator).
     """
-    if credentials is None:
-        return None
+    user: Optional[User] = None
+    if credentials is not None:
+        try:
+            payload = decode_access_token(credentials.credentials)
+        except jwt.PyJWTError:
+            payload = None
+        if payload is not None:
+            user = db.query(User).filter(User.id == payload.get("sub")).first()
+            if user is not None and not user.is_active:
+                user = None
+    if user is None:
+        yield None
+        return
+    token = set_current_org(user.org_id)
     try:
-        payload = decode_access_token(credentials.credentials)
-    except jwt.PyJWTError:
-        return None
-    user = db.query(User).filter(User.id == payload.get("sub")).first()
-    if user is None or not user.is_active:
-        return None
-    return user
+        yield user
+    finally:
+        reset_current_org(token)
 
 
 def require_role(*roles: str):

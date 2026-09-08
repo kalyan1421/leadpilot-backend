@@ -3476,6 +3476,7 @@ async def upload_recording(
             call_id=call_id,
             org_id=org_id,
             telecaller_id=telecaller_id,
+            lead_id=lead.id,
             timestamp=_parse_call_date(call_date) or datetime.utcnow(),
             transcript={"turns": []},
             audio_file_url=audio_url,
