@@ -23,3 +23,6 @@ firebase-admin>=6.5.0
 # Optional rate-limit storage backend. Required only when RATELIMIT_STORAGE_URI
 # points at Redis; the limiter falls back to in-memory storage when it is unset.
 redis>=5.0.0
+# Optional LLM tracing. Only used when LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
+# are set (see app/ai/tracing.py); the gateway is a no-op without it.
+# langfuse>=2.0.0

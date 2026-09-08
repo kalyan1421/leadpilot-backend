@@ -4,8 +4,8 @@ relevance check, and a transcript where the lead never speaks being scored
 as if it were a normal two-sided conversation.
 """
 
-import app.utils.lead_analyzer as lead_analyzer
 from app.utils.lead_analyzer import _CHUNK_OVERLAP, _CHUNK_TURNS, _MAX_CHUNKS, LeadAnalyzer, _chunk
+import app.utils.sarvam as sarvam
 
 _MINIMAL_ANALYSIS = {
     "lead_verdict": "Warm",
@@ -43,7 +43,7 @@ def test_no_org_context_gets_an_honest_relevance_reason(monkeypatch):
     be indistinguishable from a real, checked "yes this is relevant". A genuine
     wrong-number call for an org with no knowledge base configured must not
     silently look identical to a properly relevance-checked lead."""
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", _canned_extract)
+    monkeypatch.setattr(sarvam, "sarvam_extract", _canned_extract)
 
     result = LeadAnalyzer().analyze(_TWO_SIDED_TRANSCRIPT, org_context=None)
 
@@ -57,7 +57,7 @@ def test_no_org_context_gets_an_honest_relevance_reason(monkeypatch):
 def test_org_context_present_leaves_the_models_own_reason_alone(monkeypatch):
     """The fallback note must only fill in when org context is genuinely
     absent — it must never override a real relevance judgement."""
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", _canned_extract)
+    monkeypatch.setattr(sarvam, "sarvam_extract", _canned_extract)
 
     result = LeadAnalyzer().analyze(
         _TWO_SIDED_TRANSCRIPT, org_context={"name": "Acme", "services": "widgets"}
@@ -78,7 +78,7 @@ def test_a_models_own_relevance_reason_is_never_overwritten(monkeypatch):
             return answer
         return dict(_MINIMAL_SENTIMENT)
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", extract_with_reason)
+    monkeypatch.setattr(sarvam, "sarvam_extract", extract_with_reason)
 
     result = LeadAnalyzer().analyze(_TWO_SIDED_TRANSCRIPT, org_context=None)
 
@@ -96,7 +96,7 @@ def test_lead_never_speaking_is_not_scored_as_a_full_conversation(monkeypatch):
         calls_made.append(kwargs.get("tool_name"))
         return _canned_extract(*args, **kwargs)
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", tracking_extract)
+    monkeypatch.setattr(sarvam, "sarvam_extract", tracking_extract)
 
     all_agent_transcript = {
         "turns": [
@@ -117,7 +117,7 @@ def test_lead_never_speaking_is_not_scored_as_a_full_conversation(monkeypatch):
 def test_a_real_two_sided_call_still_gets_scored_normally(monkeypatch):
     """Guard against over-triggering: any transcript with at least one USER
     turn must still go through full scoring, not the empty-result shortcut."""
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", _canned_extract)
+    monkeypatch.setattr(sarvam, "sarvam_extract", _canned_extract)
 
     result = LeadAnalyzer().analyze(_TWO_SIDED_TRANSCRIPT, org_context=None)
 
@@ -136,7 +136,7 @@ def test_low_quality_transcript_gets_a_visible_caveat_and_a_prompt_warning(monke
             prompts_seen.append(messages[0]["content"])
         return _canned_extract(messages, schema=schema, tool_name=tool_name, **kw)
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", extract_and_capture)
+    monkeypatch.setattr(sarvam, "sarvam_extract", extract_and_capture)
 
     low_quality_transcript = dict(_TWO_SIDED_TRANSCRIPT, quality="low")
     result = LeadAnalyzer().analyze(low_quality_transcript, org_context={"name": "Acme"})
@@ -158,7 +158,7 @@ def test_ok_quality_transcript_gets_no_caveat_or_prompt_warning(monkeypatch):
             prompts_seen.append(messages[0]["content"])
         return _canned_extract(messages, schema=schema, tool_name=tool_name, **kw)
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", extract_and_capture)
+    monkeypatch.setattr(sarvam, "sarvam_extract", extract_and_capture)
 
     ok_transcript = dict(_TWO_SIDED_TRANSCRIPT, quality="ok")
     result = LeadAnalyzer().analyze(ok_transcript, org_context={"name": "Acme"})
@@ -181,7 +181,7 @@ def test_sentiment_intent_tags_are_deduped_across_overlapping_chunks(monkeypatch
             "intent": [{"turn": 1, "role": "AGENT", "intent": "introduction"}],
         }
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", extract_with_duplicate_intent)
+    monkeypatch.setattr(sarvam, "sarvam_extract", extract_with_duplicate_intent)
 
     analyzer = LeadAnalyzer()
     # Two overlapping chunks that both cover turn 1, mirroring what _chunk()

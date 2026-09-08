@@ -27,6 +27,7 @@ import app.api.calls as calls
 import app.utils.sarvam as sarvam
 from app.utils.precall_brief import _MAX_TOKENS
 from app.utils.sarvam import SarvamTruncatedError
+import time
 
 
 # ---------------------------------------------------------------------------
@@ -155,14 +156,14 @@ def test_truncation_escalates_the_budget_instead_of_repeating_the_request(monkey
 
     budgets = []
 
-    def fake_extract(messages, *, schema, tool_name, model, max_tokens):
+    def fake_extract(messages, *, schema, tool_name, model, max_tokens, **kw):
         budgets.append(max_tokens)
         if len(budgets) < 2:
             raise SarvamTruncatedError("truncated", max_tokens=max_tokens, completion_tokens=max_tokens)
         return {"opening_line": "hi", "key_points": [], "steps": [], "checklist": []}
 
-    monkeypatch.setattr(pb, "sarvam_extract", fake_extract)
-    monkeypatch.setattr(pb.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(sarvam, "sarvam_extract", fake_extract)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
 
     result = pb.PreCallBriefGenerator()._call([{"role": "user", "content": "hi"}])
 

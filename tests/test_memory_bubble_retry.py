@@ -10,6 +10,12 @@ Fixed to retry like the other two AI-calling modules, and to return None
 from unittest.mock import patch
 
 import app.utils.memory_bubble as memory_bubble
+import app.utils.sarvam as sarvam
+import time
+
+# Phase 2 (2026-09-08): every analysis call goes through app.ai.gateway, so the
+# stub target is the TRANSPORT (app.utils.sarvam.sarvam_extract) and backoff
+# sleeps are the gateway's `time.sleep` — the intent of each test is unchanged.
 
 
 def _calls(n=1):
@@ -33,8 +39,8 @@ def test_persistent_failure_retries_then_returns_none():
         raise RuntimeError("provider down")
 
     builder = memory_bubble.MemoryBubbleBuilder()
-    with patch.object(memory_bubble, "sarvam_extract", side_effect=_always_fails), \
-         patch.object(memory_bubble.time, "sleep"):
+    with patch.object(sarvam, "sarvam_extract", side_effect=_always_fails), \
+         patch("time.sleep"):
         result = builder.build("priya", _calls(3))
 
     assert result is None
@@ -57,8 +63,8 @@ def test_succeeds_after_a_transient_failure():
         return dict(good_response)
 
     builder = memory_bubble.MemoryBubbleBuilder()
-    with patch.object(memory_bubble, "sarvam_extract", side_effect=_fails_once_then_succeeds), \
-         patch.object(memory_bubble.time, "sleep"):
+    with patch.object(sarvam, "sarvam_extract", side_effect=_fails_once_then_succeeds), \
+         patch("time.sleep"):
         result = builder.build("priya", _calls(2))
 
     assert call_count == 2
@@ -72,8 +78,8 @@ def test_a_falsy_but_non_exception_response_also_returns_none():
     declined to call the tool) — build() must not crash trying to treat that
     as a real bubble, and must not silently write an empty one either."""
     builder = memory_bubble.MemoryBubbleBuilder()
-    with patch.object(memory_bubble, "sarvam_extract", return_value=None), \
-         patch.object(memory_bubble.time, "sleep"):
+    with patch.object(sarvam, "sarvam_extract", return_value=None), \
+         patch("time.sleep"):
         result = builder.build("priya", _calls(1))
     assert result is None
 
@@ -95,8 +101,8 @@ def test_truncation_escalates_the_budget_instead_of_repeating_the_request(monkey
                                        completion_tokens=kwargs["max_tokens"])
         return {"headline": "Warm prospect", "facts": []}
 
-    monkeypatch.setattr(memory_bubble, "sarvam_extract", truncates_once)
-    monkeypatch.setattr(memory_bubble.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(sarvam, "sarvam_extract", truncates_once)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
 
     out = memory_bubble.MemoryBubbleBuilder().build("priya", _calls(2))
 
