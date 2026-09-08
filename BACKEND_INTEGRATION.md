@@ -39,7 +39,7 @@ pip install -r requirements.txt                          # matplotlib included
 python -m uvicorn app.main:app --host 0.0.0.0 --port 8000   # API docs: http://localhost:8000/docs
 cd frontend && npm install && npm run dev                # portal: http://localhost:3000/portal
 ```
-Tables auto-create on startup (`Base.metadata.create_all`). Frontend proxies `/api/*` → `:8000` (see `frontend/next.config.js`).
+Schema is owned by Alembic (`alembic upgrade head`, run by the container start command); the app does not create tables at startup. Frontend proxies `/api/*` → `:8000` (see `frontend/next.config.js`).
 
 ## 3. Environment (`.env`)
 

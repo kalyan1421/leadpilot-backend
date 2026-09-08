@@ -121,6 +121,27 @@ Swapping the reasoning model is a config change — see [BACKEND_INTEGRATION.md]
 - **AWS:** swap the in-process recovery for an SQS/Celery worker on `processing_jobs`; `STORAGE_MODE=s3`;
   paid Sarvam tier; managed Postgres. The code is built to port without changes.
 
+## Runbook: schema, health, errors
+
+- **Schema migrations.** Alembic owns the schema; the app never calls `create_all` (it did until
+  2026-09-08, and the combination caused the 2026-09-07 outage described in the `Dockerfile`). The container
+  start command runs `alembic upgrade head && uvicorn ...`, so every deploy migrates before it serves and a
+  broken migration fails the deploy instead of the site. This is safe only while Render runs **one
+  instance**: once the service is scaled beyond that, set `alembic upgrade head` as the service's
+  **Pre-Deploy Command** in Render and drop it from the start command, so two instances can never race
+  each other applying the same revision.
+- **Adding a migration.** Chain it onto the current head (`alembic heads`), guard it with an inspector check
+  (see `alembic/versions/aa0t1u2v3w4x_*`), and never create or alter a table from application code.
+- **Health.** `GET /health` runs `SELECT 1`: `200 {"status":"ok","db":"ok"}` or
+  `503 {"status":"degraded","db":"unreachable"}`. Point Render's health check at it.
+- **Errors.** Every response carries an `X-Request-ID` header (an upstream one is honoured, otherwise a
+  uuid is minted); a 500 body includes the same `request_id`, so ask the user for it and grep the logs.
+  Set `SENTRY_DSN` (and optionally `SENTRY_ENVIRONMENT`, default `production`) to have unhandled
+  exceptions reported to Sentry; unset means off.
+- **API docs.** `/docs`, `/redoc`, `/openapi.json` are served only when `DEBUG=true`.
+- **CI.** `.github/workflows/ci.yml` lints (`ruff`), applies the migrations to a Postgres 16 service
+  container in the same shape production has, and runs the test suite on every push and PR.
+
 ## License
 
 See [LICENSE](LICENSE).
