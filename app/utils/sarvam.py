@@ -1,12 +1,15 @@
 """
-Sarvam AI — the SOLE provider for the whole pipeline:
-  - Speech-to-Text + speaker DIARIZATION (batch job, saaras:v3)  → transcript.py
-  - Translation (LLM)                                            → translation.py
-  - LLM analysis + memory synthesis (sarvam-30b/105b)            → lead_analyzer.py / memory_bubble.py
+Sarvam AI transport — the provider for:
+  - Speech-to-Text + speaker DIARIZATION (batch job, saaras:v3)  → transcription.py
+  - Translation (Mayura)                                         → translation.py
+  - Structured LLM extraction (sarvam-105b) when REASONING_PROVIDER=sarvam,
+    reached through app.ai.gateway (never call sarvam_extract directly for
+    analysis — the gateway owns retries, the truncation ladder, concurrency,
+    the circuit breaker and the llm_generations ledger).
 
 THREE-KEY ROTATION: keys come from SARVAM_API_KEYS (comma-separated in .env). When a
-key hits insufficient-credits (403) or rate-limit (429), we advance to the next key and
-retry the SAME call. When all keys are exhausted we raise — caller decides what to do.
+key hits insufficient-credits (402/403) or rate-limit (429), we advance to the next key
+and retry the SAME call. When all keys are exhausted we raise — caller decides what to do.
 
 This is the one place provider auth/rotation lives, so swapping or adding keys is config-only.
 """
@@ -20,8 +23,10 @@ import os
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from app.ai.errors import SttTimeoutError, TruncatedError
+from app.ai.gateway import EXTRACT_TEMPERATURE, ExtractResult
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -30,19 +35,21 @@ _lock = threading.Lock()
 _key_idx = 0  # which key we're currently using (module-global, rotates forward)
 
 
-class SarvamTruncatedError(ValueError):
-    """The generation hit max_tokens before the model finished its tool call.
+class SarvamTruncatedError(TruncatedError, ValueError):
+    """Legacy name for `app.ai.errors.TruncatedError` raised by this transport.
 
-    Distinct from a transient failure: retrying the identical request with the
-    identical budget can only truncate again. Callers should escalate the budget
-    (see precall_brief._call) rather than simply re-issuing.
+    The generation hit max_tokens before the model finished its tool call —
+    not a transient failure: retrying at the identical budget can only
+    truncate again, so the gateway escalates the budget instead. ValueError
+    stays in the MRO for callers that still catch that.
     """
 
-    def __init__(self, message: str, *, max_tokens: Optional[int] = None,
-                 completion_tokens: Optional[int] = None):
-        super().__init__(message)
-        self.max_tokens = max_tokens
-        self.completion_tokens = completion_tokens
+
+# Ceiling on how long transcribe_file waits for a Sarvam batch STT job. The
+# SDK's own default is 600s; a stuck job used to hold a pipeline thread for
+# that long with an opaque TimeoutError. Read via os.environ because
+# app/config.py is outside this phase's file ownership.
+STT_WAIT_TIMEOUT_SECONDS = int(os.environ.get("AI_STT_WAIT_TIMEOUT_SECONDS", "900"))
 
 # Brief pause before rotating on a 429 specifically — without it, a burst of rate-limit
 # errors across all keys burns through the whole rotation in milliseconds with zero
@@ -209,30 +216,36 @@ def sarvam_chat(messages: List[Dict[str, str]], *, model: Optional[str] = None,
     return _run_with_rotation(call)
 
 
-# Sampling temperature for every structured (tool-call) extraction. `sarvam_chat`
-# always sent temperature=0.2, but this path sent NOTHING, so scoring ran at the
-# provider's default. Measured on the stored analyses (2026-09-07): the SAME
-# 30-turn transcript scored 16 times came back BANT 52-90 and agent total 22-74
-# — far beyond what wording differences explain. Scores that feed coaching and
-# lead triage must be repeatable; a near-greedy temperature is the single
-# cheapest lever for that with the same model.
-_EXTRACT_TEMPERATURE = 0.1
+# Sampling temperature for every structured (tool-call) extraction. This path
+# used to send NOTHING, so scoring ran at the provider's default. Measured on
+# the stored analyses (2026-09-07): the SAME 30-turn transcript scored 16 times
+# came back BANT 52-90 and agent total 22-74 — far beyond what wording
+# differences explain. The value is now the gateway-wide constant so both
+# providers sample identically.
+_EXTRACT_TEMPERATURE = EXTRACT_TEMPERATURE
+
+
+def _usage_counts(resp: Any) -> Tuple[int, int]:
+    u = getattr(resp, "usage", None)
+    return (int(getattr(u, "prompt_tokens", 0) or 0), int(getattr(u, "completion_tokens", 0) or 0))
 
 
 def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
                    tool_name: str = "extract", model: Optional[str] = None,
                    max_tokens: Optional[int] = 4000,
                    reasoning_effort: Optional[str] = "low",
-                   temperature: Optional[float] = _EXTRACT_TEMPERATURE) -> Dict[str, Any]:
+                   temperature: Optional[float] = None) -> ExtractResult:
     """
     Schema-constrained structured output via FORCED tool-calling — the 2026 way to
     guarantee valid JSON (no 'return only JSON' prompt-and-pray, no unparseable output).
 
-    The model's tool arguments are constrained to `schema`; we parse + return them as a
-    dict. Going straight to the tool call also stops the reasoning model from burning the
+    The model's tool arguments are constrained to `schema`; we parse + return them as
+    an `ExtractResult` (a dict carrying token usage + the raw payload for the ledger).
+    Going straight to the tool call also stops the reasoning model from burning the
     whole token budget on hidden thinking. Rotates keys on exhaustion.
     """
     mdl = model or settings.sarvam_chat_model
+    temp = _EXTRACT_TEMPERATURE if temperature is None else temperature
     tools = [{"type": "function", "function": {
         "name": tool_name,
         "description": "Return the structured analysis result. Fill every field.",
@@ -242,104 +255,112 @@ def sarvam_extract(messages: List[Dict[str, str]], *, schema: Dict[str, Any],
 
     def call(client):
         kw: Dict[str, Any] = {"messages": messages, "model": mdl,
-                              "tools": tools, "tool_choice": tool_choice}
-        if temperature is not None:
-            kw["temperature"] = temperature
+                              "tools": tools, "tool_choice": tool_choice, "temperature": temp}
         if max_tokens is not None:
             kw["max_tokens"] = max_tokens
         if reasoning_effort is not None:
             kw["reasoning_effort"] = reasoning_effort
         resp = client.chat.completions(**kw)
-        _log_usage(tool_name, resp, max_tokens)
-        choice = resp.choices[0]
-        msg = choice.message
-        tcs = getattr(msg, "tool_calls", None) or []
-        finish = getattr(choice, "finish_reason", None)
-        if tcs:
-            args = tcs[0].function.arguments
-            if isinstance(args, str):
-                args = args.strip()
-                if not args:
-                    # An EMPTY tool-call payload is a provider contract violation,
-                    # not an empty answer — and returning {} for it was silent data
-                    # corruption. Observed live 2026-09-07: sarvam-105b emitted a
-                    # tool call with no arguments; `{}` flowed into
-                    # lead_analyzer._assemble, every clamp() fell back to its floor,
-                    # the absent lead_verdict defaulted to "Cold", and the pipeline
-                    # persisted a fully-shaped all-zero analysis with status
-                    # "completed" — indistinguishable, to every screen and every
-                    # aggregate, from a real call that genuinely scored 0.
-                    # Raise so the caller's retry loop re-issues (this is transient:
-                    # the same call succeeded on the surrounding attempts) and, if it
-                    # persists, the call is marked FAILED with a retry banner instead
-                    # of silently wrong.
-                    raise ValueError(
-                        f"Sarvam returned a '{tool_name}' tool call with EMPTY arguments "
-                        f"(finish_reason={finish}) — no analysis was produced"
-                    )
-                try:
-                    return json.loads(args)
-                except json.JSONDecodeError as e:
-                    # Half-written arguments (`{"steps": [{"title": "Greet` …) are the
-                    # OTHER face of hitting max_tokens: the model got far enough to
-                    # start the tool call, so `tool_calls` is present, but the JSON was
-                    # cut mid-string. Classify it by finish_reason so the caller
-                    # escalates the budget instead of re-issuing the same doomed
-                    # request. A malformed payload that did NOT run out of room is a
-                    # genuine contract break and still raises JSONDecodeError.
-                    if finish == "length":
-                        used = getattr(getattr(resp, "usage", None), "completion_tokens", None)
-                        raise SarvamTruncatedError(
-                            f"Sarvam '{tool_name}' tool arguments truncated at "
-                            f"max_tokens={max_tokens} (finish_reason=length, "
-                            f"completion_tokens={used}) — raise max_tokens for this call",
-                            max_tokens=max_tokens, completion_tokens=used,
-                        ) from e
-                    raise
-            return args or {}
-        # Fallback: model answered in content instead of a tool call.
-        content = (getattr(msg, "content", None) or "").strip()
-        if content:
-            start, end = content.find("{"), content.rfind("}") + 1
-            if start != -1 and end > start:
-                try:
-                    parsed = json.loads(content[start:end])
-                except json.JSONDecodeError:
-                    # The FIRST '{' to LAST '}' span isn't guaranteed to be
-                    # valid JSON on its own — prose that mentions more than
-                    # one JSON-looking snippet (two separate examples, or a
-                    # brace pair quoted from the transcript being discussed)
-                    # produces a span that's neither one. This used to raise
-                    # a raw, uncaught JSONDecodeError here instead of falling
-                    # through to the same clear "no tool_call and no
-                    # parseable content" error truly empty content gets.
-                    parsed = None
-                # A dict is the only shape a real analysis answer can take;
-                # a span bounded by '{' and '}' can only parse to an object
-                # if it parses at all, so this is defensive rather than a
-                # case that's actually been observed.
-                if isinstance(parsed, dict):
-                    return parsed
-        # No tool call AND no content almost always means the generation was cut off
-        # at max_tokens before the model finished emitting tool arguments — the
-        # reasoning tokens are spent first, so a budget that is merely "generous for
-        # the answer" still yields a completely empty message. Say so explicitly:
-        # "no tool_call and no parseable content" on its own sent debugging down a
-        # provider/schema rabbit hole. A truncation is NOT transient — retrying the
-        # same request with the same budget can only fail again.
-        if finish == "length":
-            used = getattr(getattr(resp, "usage", None), "completion_tokens", None)
-            raise SarvamTruncatedError(
-                f"Sarvam response truncated at max_tokens={max_tokens} "
-                f"(finish_reason=length, completion_tokens={used}) before it emitted the "
-                f"'{tool_name}' tool call — raise max_tokens for this call",
-                max_tokens=max_tokens, completion_tokens=used,
-            )
-        raise ValueError(
-            f"Sarvam returned no tool_call and no parseable content (finish_reason={finish})"
-        )
+        parsed, raw = _tool_payload(resp, tool_name=tool_name, max_tokens=max_tokens)
+        prompt_tokens, completion_tokens = _usage_counts(resp)
+        return ExtractResult(parsed, raw=raw, model=mdl, prompt_tokens=prompt_tokens,
+                             completion_tokens=completion_tokens, finish_reason="stop")
 
     return _run_with_rotation(call)
+
+
+def _tool_payload(resp: Any, *, tool_name: str, max_tokens: Optional[int]) -> Tuple[Dict[str, Any], str]:
+    """(parsed tool arguments, raw text) from one chat completion, or raise:
+    `SarvamTruncatedError` when the budget ran out, `ValueError` /
+    `JSONDecodeError` on a genuine contract break."""
+    choice = resp.choices[0]
+    msg = choice.message
+    tcs = getattr(msg, "tool_calls", None) or []
+    finish = getattr(choice, "finish_reason", None)
+    if tcs:
+        args = tcs[0].function.arguments
+        if isinstance(args, str):
+            args = args.strip()
+            if not args:
+                # An EMPTY tool-call payload is a provider contract violation,
+                # not an empty answer — and returning {} for it was silent data
+                # corruption. Observed live 2026-09-07: sarvam-105b emitted a
+                # tool call with no arguments; `{}` flowed into
+                # lead_analyzer._assemble, every clamp() fell back to its floor,
+                # the absent lead_verdict defaulted to "Cold", and the pipeline
+                # persisted a fully-shaped all-zero analysis with status
+                # "completed" — indistinguishable, to every screen and every
+                # aggregate, from a real call that genuinely scored 0.
+                # Raise so the gateway's retry loop re-issues (this is transient:
+                # the same call succeeded on the surrounding attempts) and, if it
+                # persists, the call is marked FAILED with a retry banner instead
+                # of silently wrong.
+                raise ValueError(
+                    f"Sarvam returned a '{tool_name}' tool call with EMPTY arguments "
+                    f"(finish_reason={finish}) — no analysis was produced"
+                )
+            try:
+                return json.loads(args), args
+            except json.JSONDecodeError as e:
+                # Half-written arguments (`{"steps": [{"title": "Greet` …) are the
+                # OTHER face of hitting max_tokens: the model got far enough to
+                # start the tool call, so `tool_calls` is present, but the JSON was
+                # cut mid-string. Classify it by finish_reason so the gateway
+                # escalates the budget instead of re-issuing the same doomed
+                # request. A malformed payload that did NOT run out of room is a
+                # genuine contract break and still raises JSONDecodeError.
+                if finish == "length":
+                    _, used = _usage_counts(resp)
+                    raise SarvamTruncatedError(
+                        f"Sarvam '{tool_name}' tool arguments truncated at "
+                        f"max_tokens={max_tokens} (finish_reason=length, "
+                        f"completion_tokens={used}) — raise max_tokens for this call",
+                        max_tokens=max_tokens, completion_tokens=used,
+                    ) from e
+                raise
+        parsed = args or {}
+        return parsed, json.dumps(parsed, ensure_ascii=False)
+    # Fallback: model answered in content instead of a tool call.
+    content = (getattr(msg, "content", None) or "").strip()
+    if content:
+        start, end = content.find("{"), content.rfind("}") + 1
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(content[start:end])
+            except json.JSONDecodeError:
+                # The FIRST '{' to LAST '}' span isn't guaranteed to be
+                # valid JSON on its own — prose that mentions more than
+                # one JSON-looking snippet (two separate examples, or a
+                # brace pair quoted from the transcript being discussed)
+                # produces a span that's neither one. This used to raise
+                # a raw, uncaught JSONDecodeError here instead of falling
+                # through to the same clear "no tool_call and no
+                # parseable content" error truly empty content gets.
+                parsed = None
+            # A dict is the only shape a real analysis answer can take;
+            # a span bounded by '{' and '}' can only parse to an object
+            # if it parses at all, so this is defensive rather than a
+            # case that's actually been observed.
+            if isinstance(parsed, dict):
+                return parsed, content
+    # No tool call AND no content almost always means the generation was cut off
+    # at max_tokens before the model finished emitting tool arguments — the
+    # reasoning tokens are spent first, so a budget that is merely "generous for
+    # the answer" still yields a completely empty message. Say so explicitly:
+    # "no tool_call and no parseable content" on its own sent debugging down a
+    # provider/schema rabbit hole. A truncation is NOT transient — retrying the
+    # same request with the same budget can only fail again.
+    if finish == "length":
+        _, used = _usage_counts(resp)
+        raise SarvamTruncatedError(
+            f"Sarvam response truncated at max_tokens={max_tokens} "
+            f"(finish_reason=length, completion_tokens={used}) before it emitted the "
+            f"'{tool_name}' tool call — raise max_tokens for this call",
+            max_tokens=max_tokens, completion_tokens=used,
+        )
+    raise ValueError(
+        f"Sarvam returned no tool_call and no parseable content (finish_reason={finish})"
+    )
 
 
 def sarvam_translate_text(
@@ -398,37 +419,36 @@ def _identify_roles(messages: List[Dict[str, str]], schema: Dict[str, Any]) -> O
     model for a one-token classification that blocks the STT pipeline. This is
     deliberately NOT governed by settings.reasoning_provider: that switch chooses
     the brain for post-call ANALYSIS, whereas this is a latency-critical support
-    step inside transcription.
+    step inside transcription — so each provider is named explicitly.
 
-    Falls back to Sarvam (with one escalated retry) whenever Gemini is absent or
+    Falls back to Sarvam (with one escalated retry, no transient retries — each
+    attempt costs 40-90s inside the STT path) whenever Gemini is absent or
     errors, so a deployment with no GEMINI_API_KEYS still works — just less
     reliably. Returns None if nothing answered; the caller then keeps the
     transcript and marks the mapping unverified rather than failing the call.
     """
+    from app.ai.gateway import get_provider, load_prompt
+
+    prompt = load_prompt("role_classify")
+    input_text = messages[-1].get("content", "") if messages else ""
+    common = dict(prompt=prompt, schema=schema, messages=messages, input_text=input_text,
+                  stage="role_classify", max_retries=0)
     if settings.gemini_api_keys:
         try:
-            from app.utils.gemini import gemini_extract
-            return gemini_extract(messages, schema=schema, tool_name="identify_call_roles",
-                                  max_tokens=_ROLE_CLASSIFY_GEMINI_TOKENS)
+            return get_provider("gemini").generate_structured(
+                max_output_tokens=_ROLE_CLASSIFY_GEMINI_TOKENS,
+                ceiling=_ROLE_CLASSIFY_GEMINI_TOKENS * _ROLE_CLASSIFY_ESCALATION, **common,
+            ).parsed
         except Exception as e:  # noqa: BLE001 — any Gemini failure just falls through
             logger.warning(f"Gemini role classification failed ({str(e)[:100]}); trying Sarvam")
-
-    budget = _ROLE_CLASSIFY_SARVAM_TOKENS
-    for attempt in range(2):
-        try:
-            return sarvam_extract(messages, schema=schema, tool_name="identify_call_roles",
-                                  max_tokens=budget)
-        except SarvamTruncatedError as e:
-            # Bounded deliberately: every attempt costs 40-90s inside the STT
-            # path, and the caller's fallback (first speaker = agent) is a
-            # tolerable degradation, unlike a multi-minute upload.
-            logger.warning(f"role classification truncated at {e.max_tokens} tokens "
-                           f"(attempt {attempt + 1})")
-            budget *= _ROLE_CLASSIFY_ESCALATION
-        except Exception as e:  # noqa: BLE001 — fail soft; STT must stay usable
-            logger.warning(f"role classification failed: {str(e)[:100]}")
-            return None
-    return None
+    try:
+        return get_provider("sarvam").generate_structured(
+            max_output_tokens=_ROLE_CLASSIFY_SARVAM_TOKENS,
+            ceiling=_ROLE_CLASSIFY_SARVAM_TOKENS * _ROLE_CLASSIFY_ESCALATION, **common,
+        ).parsed
+    except Exception as e:  # noqa: BLE001 — fail soft; STT must stay usable
+        logger.warning(f"role classification failed: {str(e)[:100]}")
+        return None
 
 
 def _infer_agent_speaker(
@@ -484,19 +504,12 @@ def _infer_agent_speaker(
         },
         "required": ["agent_speaker", "confidence"],
     }
+    from app.ai.prompts import load_prompt
+
     try:
         result = _identify_roles(
             [
-                {
-                    "role": "system",
-                    "content": (
-                        "Identify which diarized speaker is the TELECALLER/AGENT in this sales call. "
-                        "The agent represents the company: they may introduce the company, explain "
-                        "the product, ask qualification questions, handle objections, or arrange a "
-                        "follow-up. The other speaker is the LEAD/CUSTOMER. Do not assume the first "
-                        "speaker is the agent. The conversation may be Telugu, English, or code-mixed."
-                    ),
-                },
+                {"role": "system", "content": load_prompt("role_classify").text},
                 {"role": "user", "content": "\n".join(lines)},
             ],
             schema,
@@ -676,8 +689,17 @@ def transcribe_file(audio_path: str, *, mode: Optional[str] = None,
         # only path to a 2-speaker transcript. Its latency is Sarvam's queue/processing
         # (~30s for a 2-min call), not our code — poll tighter (2s vs default 5s) to shave
         # the detection slack. This runs in the background ProcessingJob queue, so it never
-        # blocks the user (upload → 202 + call_id → poll status).
-        job.wait_until_complete(poll_interval=2)
+        # blocks the user (upload → 202 + call_id → poll status). The wait is
+        # bounded (STT_WAIT_TIMEOUT_SECONDS): a job Sarvam never finishes must
+        # not hold a worker thread forever.
+        try:
+            job.wait_until_complete(poll_interval=2, timeout=STT_WAIT_TIMEOUT_SECONDS)
+        except TimeoutError as e:
+            raise SttTimeoutError(
+                f"Sarvam STT job {job.job_id} did not complete within "
+                f"{STT_WAIT_TIMEOUT_SECONDS}s (AI_STT_WAIT_TIMEOUT_SECONDS); giving up so the "
+                f"pipeline thread is released"
+            ) from e
         if job.is_failed():
             raise RuntimeError(f"Sarvam STT job {job.job_id} failed")
         out_dir = tempfile.mkdtemp(prefix="sarvam_stt_")

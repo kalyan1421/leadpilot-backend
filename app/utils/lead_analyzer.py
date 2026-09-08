@@ -11,31 +11,36 @@ Design (why it's built this way):
     each chunk digested (map), then scored from the digests (reduce). Sentiment is mapped
     per chunk and concatenated. Short calls collapse to the single-window fast path.
   - DETERMINISTIC AGGREGATION stays downstream (lead_intelligence): the LLM emits signals,
-    code computes BANT totals / agent total / rings. Provider = Sarvam only (key rotation
-    handled in app.utils.sarvam).
+    code computes BANT totals / agent total / rings. Every model call goes through
+    app.ai.gateway (provider registry, retries, truncation ladder, ledger); the prompts
+    are versioned files under app/ai/prompts/.
 
 Output contract is unchanged — every field the DB / /score endpoint / memory read is produced:
   sentiment_arc, intent_tags, entities, bant_score, bant_breakdown, lead_verdict,
   call_summary, key_points, next_steps(+action_label), next_action, agent_debrief(+*_note).
 """
 
+import contextvars
 import logging
 import math
-import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from app.ai import gateway
+from app.ai.errors import AnalysisFailed
+from app.ai.prompts import load_prompt, render_org_context
 from app.config import settings
-from app.utils.gemini import GeminiTruncatedError
 from app.utils.lead_intelligence import sentiment_label
-from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 _MAP_WORKERS = 4  # bounded concurrency for per-chunk map calls on long transcripts
 
 logger = logging.getLogger(__name__)
 
-# Retry each structured call a couple times — Sarvam can transiently 5xx / return junk args.
-_MAX_RETRIES = 2
+# Transient-failure retries and the truncation escalation factor are gateway
+# policy now; the names are kept because the token-budget tests reason about
+# the ladder in these terms.
+_MAX_RETRIES = gateway.MAX_RETRIES
+_TOKEN_ESCALATION = gateway.TOKEN_ESCALATION
 
 # sarvam-105b is a REASONING model: hidden reasoning tokens come out of the SAME
 # max_tokens budget as the answer, and it spends them freely. Measured against a
@@ -62,13 +67,11 @@ _MAX_RETRIES = 2
 # So over-provisioning costs nothing and under-provisioning is expensive: put the
 # floor above the observed tail rather than near the median.
 _BASE_MAX_TOKENS = 32000
-_TOKEN_ESCALATION = 2
 # Hard ceiling for the escalation ladder. sarvam-105b's context is 128K TOTAL
 # (prompt + hidden reasoning + answer), so an unbounded doubling from a 32000
 # floor would reach 128000 on the third attempt and ask for the entire window —
 # an API error rather than the clean truncation the retry logic expects.
 _MAX_TOKEN_CEILING = 64000
-_RETRY_BASE = 2.0
 
 # Scoring window: a call up to this many turns is scored in ONE pass over the full
 # numbered transcript, so every *_evidence_turns citation points at text the model
@@ -86,6 +89,47 @@ _CHUNK_TURNS = 40
 _CHUNK_OVERLAP = 4
 
 _VERDICTS = ["Hot", "Warm", "Cold", "Junk"]
+
+# Every numeric score the model emits, with its range. ONE table drives both
+# the JSON schema (`minimum`/`maximum`, so the provider constrains the value)
+# and post-hoc validation in `_assemble` (so an out-of-range value is logged
+# with the field and the offending value before it is clamped — never silently).
+BANT_RANGE = (0, 25)
+AGENT_DIM_RANGE = (0, 20)
+PUNCTUALITY_RANGE = (0, 10)
+SENTIMENT_RANGE = (-2, 2)
+BANT_DIMS = ("budget", "authority", "need", "timeline")
+AGENT_DIMS = ("opening", "discovery", "pitch", "objection_handling", "closing")
+SCORE_BOUNDS: Dict[str, Tuple[int, int]] = {
+    **{f"{d}_score": BANT_RANGE for d in BANT_DIMS},
+    **{f"{d}_score": AGENT_DIM_RANGE for d in AGENT_DIMS},
+    "punctuality_score": PUNCTUALITY_RANGE,
+}
+
+
+def _int_field(bounds: Tuple[int, int]) -> Dict[str, Any]:
+    lo, hi = bounds
+    return {"type": "integer", "minimum": lo, "maximum": hi}
+
+
+def _bounded(value: Any, bounds: Tuple[int, int], field: str) -> int:
+    """Coerce a model-emitted score into its range, LOUDLY. A non-numeric or
+    out-of-range value means the provider broke the schema contract; it still
+    has to become a number for the stored contract, but the field and the
+    offending value go to the log first so it is never a silent zero."""
+    lo, hi = bounds
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        logger.warning(f"Lead analysis: {field}={value!r} is not numeric — using {lo}")
+        return lo
+    if not math.isfinite(f):   # guard inf/-inf/nan (OverflowError on int(round(inf)))
+        logger.warning(f"Lead analysis: {field}={value!r} is not finite — using {lo}")
+        return lo
+    clamped = max(lo, min(hi, int(round(f))))
+    if clamped != f:
+        logger.warning(f"Lead analysis: {field}={value!r} outside {lo}..{hi} — clamped to {clamped}")
+    return clamped
 _TONES = ["positive", "neutral", "negative", "mixed"]
 _ACTION_TYPES = ["send_whatsapp", "send_sms", "send_email", "schedule_callback", "schedule_visit", "note"]
 
@@ -115,22 +159,22 @@ _SCORING_SCHEMA: Dict[str, Any] = {
         "lead_verdict": {"type": "string", "enum": _VERDICTS},
         "lead_verdict_reason": {"type": "string"},
         # BANT — each dimension 0-25 + a short reason
-        "budget_score": {"type": "integer"}, "budget_reason": {"type": "string"},
-        "authority_score": {"type": "integer"}, "authority_reason": {"type": "string"},
-        "need_score": {"type": "integer"}, "need_reason": {"type": "string"},
-        "timeline_score": {"type": "integer"}, "timeline_reason": {"type": "string"},
+        "budget_score": _int_field(BANT_RANGE), "budget_reason": {"type": "string"},
+        "authority_score": _int_field(BANT_RANGE), "authority_reason": {"type": "string"},
+        "need_score": _int_field(BANT_RANGE), "need_reason": {"type": "string"},
+        "timeline_score": _int_field(BANT_RANGE), "timeline_reason": {"type": "string"},
         # Telecaller execution — each dimension 0-20 + a one-line note (renders under the bar)
-        "opening_score": {"type": "integer"}, "opening_note": {"type": "string"},
-        "discovery_score": {"type": "integer"}, "discovery_note": {"type": "string"},
-        "pitch_score": {"type": "integer"}, "pitch_note": {"type": "string"},
-        "objection_handling_score": {"type": "integer"}, "objection_handling_note": {"type": "string"},
-        "closing_score": {"type": "integer"}, "closing_note": {"type": "string"},
+        "opening_score": _int_field(AGENT_DIM_RANGE), "opening_note": {"type": "string"},
+        "discovery_score": _int_field(AGENT_DIM_RANGE), "discovery_note": {"type": "string"},
+        "pitch_score": _int_field(AGENT_DIM_RANGE), "pitch_note": {"type": "string"},
+        "objection_handling_score": _int_field(AGENT_DIM_RANGE), "objection_handling_note": {"type": "string"},
+        "closing_score": _int_field(AGENT_DIM_RANGE), "closing_note": {"type": "string"},
         # Punctuality (0-10) — judged from the transcript's OWN turn timestamps
         # (pacing: no rambling/dead air, timely progression), not any external
         # scheduling data (the system has no reliable call-was-scheduled-for-X
         # signal to compare against). Additive to the 5 dimensions above, not a
         # replacement — those keep their existing 0-20 scale unchanged.
-        "punctuality_score": {"type": "integer"}, "punctuality_note": {"type": "string"},
+        "punctuality_score": _int_field(PUNCTUALITY_RANGE), "punctuality_note": {"type": "string"},
         "punctuality_evidence_turns": {"type": "array", "items": {"type": "integer"}},
         # Evidence: the transcript Turn numbers that justify each dimension's score.
         # Resolved to exact quote+timestamp+speaker downstream (auditable, not paraphrased).
@@ -222,8 +266,8 @@ _SENTIMENT_SCHEMA: Dict[str, Any] = {
         "turns": {"type": "array", "items": {
             "type": "object",
             "properties": {
-                "turn": {"type": "integer"},
-                "score": {"type": "integer"},
+                "turn": {"type": "integer", "minimum": 1},
+                "score": _int_field(SENTIMENT_RANGE),
                 "label": {"type": "string", "enum": _SENTIMENT_LABELS},
                 "intent": {"type": "string", "enum": _INTENT_TAGS},
             },
@@ -250,107 +294,58 @@ _DIGEST_SCHEMA: Dict[str, Any] = {
     "required": ["summary"],
 }
 
-_SCORING_SYS = (
-    "You are an expert sales-call analyst for an Indian telecalling team (Telugu/Hindi/English, "
-    "often code-mixed). Analyse the call and record the structured result. Each transcript line "
-    "is 'Turn N [ROLE] @MM:SS: text' where AGENT is the telecaller and USER is the prospect. "
-    "Judge ONLY from what was actually said — never invent facts, names, prices or intentions.\n\n"
-    "TELECALLER DIMENSIONS (each 0-20). Anchors: 0 = did not happen; 5 = attempted but weak or "
-    "incomplete; 10 = adequate/basic; 15 = good, clear and customer-focused; 20 = excellent, "
-    "textbook. Score in steps of 1, not only multiples of 5.\n"
-    "- opening: greets, names self and company, states the purpose, checks the prospect can talk.\n"
-    "- discovery: asks about the prospect's need, situation, budget, timeline and who decides; "
-    "listens and acknowledges answers instead of talking over them.\n"
-    "- pitch: explains the offering in terms of the prospect's STATED need with specifics (price, "
-    "location, benefit, next step) rather than generic claims.\n"
-    "- objection_handling: acknowledges a concern, answers it with facts, and checks it is resolved. "
-    "If the prospect raised NO objection or hesitation, score how well the agent pre-empted doubts "
-    "and kept the call smooth (typically 10-14) — 0 is reserved for objections that were raised "
-    "and ignored.\n"
-    "- closing: asks for a concrete commitment (visit, appointment, callback, payment), confirms "
-    "date/time/details, and ends with a clear next step. Merely saying goodbye scores at most 5.\n"
-    "Each *_note is ONE sentence (max 14 words) naming the specific behaviour behind the score.\n"
-    "NOT-APPLICABLE STAGES: score 0 only when a stage was genuinely NEEDED and the agent skipped "
-    "it. When the call itself made a stage unnecessary — an INBOUND caller who already knows what "
-    "they want needs no pitch; a caller who states their need immediately needs little discovery; "
-    "a caller who raises no doubts needs no objection handling — do not punish the agent for its "
-    "absence. Score how well they handled it not being needed (typically 10-14) and say so in the "
-    "note. A short, efficient call that achieved its purpose is a GOOD call, not a low-scoring "
-    "one.\n\n"
-    "BANT (each 0-25 — lead quality for THIS business). Anchors: 0 = not discussed or clearly "
-    "absent; 8 = vague or indirect hint; 16 = stated but not confirmed; 25 = explicitly confirmed "
-    "by the prospect. budget = money available or the quoted price accepted; authority = this "
-    "person decides (buying for themselves counts); need = a real, stated need the offering "
-    "serves; timeline = when they will act (a booked appointment or visit = 25; 'someday' = 8). "
-    "Each *_reason is one short sentence citing what was said.\n"
-    "SCORE EACH BANT DIMENSION ONLY FROM WHAT WAS SAID ABOUT THAT DIMENSION. If a dimension "
-    "never came up, score it 0 and write 'not discussed' — do NOT infer it from the prospect's "
-    "enthusiasm, politeness, or willingness to meet. A caller who books an appointment without "
-    "any mention of money scores budget 0, not a high budget because they sounded committed. "
-    "Enthusiasm is already captured by need, timeline and the verdict; counting it again under "
-    "budget or authority double-counts the same signal.\n\n"
-    "VERDICT must agree with BANT and behaviour: Hot = clear buy intent AND a concrete "
-    "commitment (booked, will visit, will pay, 'send details and I will confirm'), BANT total "
-    "usually >= 70. Warm = genuine interest but no commitment yet (typically 40-69). Cold = "
-    "little interest, deferred or declined (typically below 40). Junk = wrong number, spam, no "
-    "real conversation, or entirely unrelated. lead_verdict_reason: one sentence naming the "
-    "deciding moment.\n\n"
-    "EVIDENCE (CRITICAL): for each of the 5 telecaller dimensions return *_evidence_turns = the "
-    "1-2 Turn NUMBERS where that behaviour actually happens (or where it should have happened). "
-    "Use DISTINCT, specific turns per dimension — do NOT cite Turn 1 for everything — and only "
-    "cite turn numbers that exist in the transcript.\n\n"
-    "PUNCTUALITY (0-10): pacing judged from the @MM:SS timestamps only — 10 = brisk, no dead air, "
-    "moves through the stages promptly; 5 = some drift or repetition; 0 = long gaps or the call "
-    "dragged with no progress. This is NOT about whether the call happened at an externally "
-    "scheduled time (you cannot see that).\n\n"
-    "SCRIPT COMPLIANCE: one entry per step (opening, discovery, pitch, objection_handling, "
-    "closing): 'followed' (done at the right point), 'too_early' (e.g. pricing before "
-    "discovery), 'too_late' (done but delayed), or 'skipped' (never done).\n\n"
-    "ENTITIES: fill only with values that were actually stated; leave blank otherwise. "
-    "next_steps: 1-4 concrete actions for the telecaller, each with a valid action_type. "
-    "key_points: 3-5 short bullets a manager can skim.\n\n"
-    "RELEVANCE FILTER: if an ORGANISATION CONTEXT block is present, first judge whether this call "
-    "is actually about that business's stated services. If it clearly is not (wrong number, "
-    "unrelated topic, spam), set is_relevant=false and explain why in relevance_reason — this is "
-    "a LABEL only. Still score EVERY dimension honestly from what actually happened (telecaller "
-    "performance, BANT, punctuality, every script_compliance entry) exactly as for a relevant "
-    "call; do NOT blank scores to 0 or force the verdict to Junk just because the call is "
-    "off-topic — a genuine wrong number will naturally score low on lead quality. If it IS "
-    "relevant, set is_relevant=true and let the organisation's services, pricing, audience and "
-    "brand voice sharpen your judgement of fit and next steps. If no ORGANISATION CONTEXT is "
-    "present, always set is_relevant=true and score normally."
-)
-_SENTIMENT_SYS = (
-    "You are a sentiment analyst for sales calls (Telugu/Hindi/English, often code-mixed). For EACH "
-    "transcript turn output exactly ONE entry with the same turn number. "
-    "score is an INTEGER from -2 to 2: -2 = hostile, angry, or trying to end the call; -1 = doubtful, "
-    "annoyed, or pushing back; 0 = neutral, factual, plain greeting or answer; +1 = engaged, curious, "
-    "agreeable; +2 = enthusiastic or committed (asks to book, confirms, thanks warmly). Use the whole "
-    "range — do not mark nearly everything 0 or +1. "
-    "label must match the score: frustrated (-2), cautious (-1), neutral (0), interested (+1 or +2). "
-    "On USER turns score the PROSPECT's emotion; on AGENT turns score the agent's tone. "
-    "intent is EXACTLY ONE of: introduction (greeting/identifying), discovery (asking or answering "
-    "about needs, budget, timing, decision-maker), pitch (describing the offering), objection "
-    "(pushback on price, trust, need or timing), buy_signal (prospect shows willingness to buy, "
-    "visit, book or pay), defer (asks to call later / will think about it), close (asking for or "
-    "agreeing to a concrete next step), small_talk, or neutral."
-)
-_DIGEST_SYS = (
-    "You are summarising ONE part of a longer sales call. Capture what happened, buying signals, "
-    "objections, commitments, and any budget/authority/need/timeline/location/product details stated. "
-    "key_turns: the Turn NUMBERS (from the lines shown) of this segment's most decisive moments."
-)
+# Prompts are versioned files (app/ai/prompts/<name>.md); the module-level
+# names are kept for the scripts and tests that print or inspect them.
+_SCORING_PROMPT = load_prompt("scoring")
+_SENTIMENT_PROMPT = load_prompt("sentiment")
+_DIGEST_PROMPT = load_prompt("digest")
+_SCORING_SYS = _SCORING_PROMPT.text
+_SENTIMENT_SYS = _SENTIMENT_PROMPT.text
+_DIGEST_SYS = _DIGEST_PROMPT.text
+
+# Which versioned prompt + ledger stage each forced tool call belongs to.
+_TOOL_STAGES = {
+    "record_analysis": ("score", _SCORING_PROMPT),
+    "record_sentiment": ("sentiment", _SENTIMENT_PROMPT),
+    "record_digest": ("digest", _DIGEST_PROMPT),
+}
+
+
+def _in_context(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Carry the gateway's ledger context (call_id/org_id) onto executor threads —
+    ContextVars do not cross thread boundaries on their own. A Context can only
+    be entered once at a time, and `ex.map` runs the wrapper for several chunks
+    concurrently, so every invocation gets its own copy."""
+    ctx = contextvars.copy_context()
+    return lambda *a, **kw: ctx.copy().run(fn, *a, **kw)
+
 
 class LeadAnalyzer:
     def __init__(self):
         # Reasoning provider is config-selected. STT/diarization stay on Sarvam regardless;
         # this only decides which LLM does the structured analysis/scoring/sentiment.
         self.provider = (settings.reasoning_provider or "sarvam").lower()
-        self.model = settings.gemini_model if self.provider == "gemini" else settings.sarvam_chat_model
+        self.model = gateway.get_provider(self.provider).default_model()
 
     # -- public ------------------------------------------------------------
 
-    def analyze(self, transcript: Dict[str, Any], org_context: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    def analyze(self, transcript: Dict[str, Any], org_context: Optional[Dict[str, Any]] = None, *,
+                call_id: Optional[str] = None, org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Compatibility shim: None on failure, so app/api/calls.py keeps
+        working unchanged today. New code should call `analyze_strict`.
+        # TODO(phase-4): switch calls.py to analyze_call_strict and stop writing zero rows.
+        """
+        try:
+            return self.analyze_strict(transcript, org_context, call_id=call_id, org_id=org_id)
+        except AnalysisFailed as e:
+            logger.error(f"Lead analysis failed: {e.reason}", exc_info=e.cause)
+            return None
+
+    def analyze_strict(self, transcript: Dict[str, Any], org_context: Optional[Dict[str, Any]] = None, *,
+                       call_id: Optional[str] = None, org_id: Optional[str] = None) -> Dict[str, Any]:
+        """Full analysis, or `AnalysisFailed` with the reason. A transcript with
+        nothing to score (no turns / the lead never spoke) is an honest
+        empty result, not a failure."""
         turns = self._turns(transcript)
         if not turns:
             return self._empty_result()
@@ -371,149 +366,129 @@ class LeadAnalyzer:
                 f"(role_mapping={transcript.get('role_mapping')!r}) — telecaller scores "
                 "for this call are attribution-dependent and flagged to the user"
             )
-        try:
-            # Two different windows on purpose: scoring reads the whole call in one
-            # pass whenever it fits (real evidence, one LLM round); sentiment is
-            # per-turn output and stays in small parallel chunks.
-            chunks = _chunk(turns, _SCORE_WINDOW_TURNS, _CHUNK_OVERLAP)
-            sentiment_chunks = _chunk(turns, _CHUNK_TURNS, 0)
+        with gateway.generation_context(call_id=call_id, org_id=org_id):
+            try:
+                return self._run(turns, org_context, quality, roles_unreliable)
+            except AnalysisFailed:
+                raise
+            except Exception as e:  # noqa: BLE001 — every failure becomes a typed, reasoned one
+                raise AnalysisFailed(f"{type(e).__name__}: {str(e)[:200]}", cause=e) from e
 
-            def _score() -> Dict[str, Any]:
-                if len(chunks) == 1:
-                    return self._call(
-                        self._score_messages(self._numbered(turns), org_context, quality,
-                                             roles_unreliable),
-                        _SCORING_SCHEMA, "record_analysis")
-                logger.info(f"Lead analysis: long call → map-reduce over {len(chunks)} chunks")
-                def _digest(c):
-                    rng = [c["start"], c["start"] + len(c["turns"]) - 1]
-                    try:
-                        out = self._call(self._digest_messages(self._numbered(c["turns"], c["start"])),
-                                         _DIGEST_SCHEMA, "record_digest")
-                        # Stay falsy when the model returned nothing usable: the
-                        # aggregate "N/M segment digests failed" warning below
-                        # counts falsy entries, and unconditionally attaching the
-                        # turn range would make an empty digest look successful.
-                        return {**out, "_turn_range": rng} if out else {}
-                    except Exception as e:  # one bad chunk shouldn't kill the whole call
-                        logger.warning(f"digest chunk @ {c['start']} failed: {str(e)[:80]}")
-                        return {}
-                with ThreadPoolExecutor(max_workers=_MAP_WORKERS) as ex:
-                    digests = list(ex.map(_digest, chunks))
-                failed_count = sum(1 for d in digests if not d)
-                if failed_count:
-                    # Each failure is already logged individually above; this
-                    # is the aggregate signal — "3 of 5 segments failed" is
-                    # what actually tells you the reduce step is scoring off
-                    # a badly-degraded picture of the call, which a single
-                    # buried warning line per chunk doesn't communicate.
-                    logger.warning(
-                        f"Lead analysis: {failed_count}/{len(digests)} segment digests "
-                        "failed — reduce step will score from a partial picture of the call"
-                    )
-                # Scale with digest count like _sentiment already scales with
-                # turn count (line ~368) — the reduce prompt concatenates one
-                # block per digest, so a call with many segments starts with
-                # a larger prompt than _BASE_MAX_TOKENS was sized for, making
-                # it more likely to truncate on the very first attempt purely
-                # from segment count rather than genuine reasoning length.
-                reduce_budget = max(_BASE_MAX_TOKENS, len(digests) * 500)
-                return self._call(self._reduce_messages(digests, org_context, quality,
-                                                        roles_unreliable),
-                                  _SCORING_SCHEMA, "record_analysis", max_tokens=reduce_budget)
+    def _run(self, turns: List[Dict[str, Any]], org_context: Optional[Dict[str, Any]],
+             quality: Optional[str], roles_unreliable: bool) -> Dict[str, Any]:
+        # Two different windows on purpose: scoring reads the whole call in one
+        # pass whenever it fits (real evidence, one LLM round); sentiment is
+        # per-turn output and stays in small parallel chunks.
+        chunks = _chunk(turns, _SCORE_WINDOW_TURNS, _CHUNK_OVERLAP)
+        sentiment_chunks = _chunk(turns, _CHUNK_TURNS, 0)
 
-            # Sentiment is computed straight from `chunks` — it doesn't depend on
-            # scoring/digests at all, so run it concurrently with _score() instead
-            # of after it. Was previously sequential (scoring fully done, *then*
-            # sentiment started), wasting the entire sentiment phase's wall-clock
-            # time on every call.
-            with ThreadPoolExecutor(max_workers=2) as top_ex:
-                score_future = top_ex.submit(_score)
-                sentiment_future = top_ex.submit(self._sentiment, sentiment_chunks)
-                scoring = score_future.result()
-                arc, intent = sentiment_future.result()
-
-            result = self._assemble(scoring, arc, intent, turns)
-            # Both caveats below piggyback on relevance_reason, the one field
-            # that already renders on the mobile Score tab ("Relevance note:
-            # ..."), rather than adding a new field that would need a mobile
-            # change to ever be seen. Neither overrides a real answer from
-            # the model — they only fill a gap the model had no way to fill.
-            caveats = []
-            if not org_context:
-                # _SCORING_SYS explicitly tells the model to always set
-                # is_relevant=true with no org context — it has no basis to
-                # judge otherwise. That's the right default (guessing without
-                # grounding risks false-negative-ing a real lead), but it was
-                # previously silent: a genuine wrong-number/spam call got
-                # scored and marked "completed" exactly like a real lead, with
-                # nothing distinguishing "the AI checked and it's relevant"
-                # from "relevance was never checked at all".
-                caveats.append(
-                    "No organisation knowledge base configured — every call "
-                    "is scored without a relevance check."
+        def _score() -> Dict[str, Any]:
+            if len(chunks) == 1:
+                return self._call(
+                    self._score_messages(self._numbered(turns), org_context, quality,
+                                         roles_unreliable),
+                    _SCORING_SCHEMA, "record_analysis")
+            logger.info(f"Lead analysis: long call → map-reduce over {len(chunks)} chunks")
+            def _digest(c):
+                rng = [c["start"], c["start"] + len(c["turns"]) - 1]
+                try:
+                    out = self._call(self._digest_messages(self._numbered(c["turns"], c["start"])),
+                                     _DIGEST_SCHEMA, "record_digest")
+                    # Stay falsy when the model returned nothing usable: the
+                    # aggregate "N/M segment digests failed" warning below
+                    # counts falsy entries, and unconditionally attaching the
+                    # turn range would make an empty digest look successful.
+                    return {**out, "_turn_range": rng} if out else {}
+                except Exception as e:  # one bad chunk shouldn't kill the whole call
+                    logger.warning(f"digest chunk @ {c['start']} failed: {str(e)[:80]}")
+                    return {}
+            with ThreadPoolExecutor(max_workers=_MAP_WORKERS) as ex:
+                digests = list(ex.map(_in_context(_digest), chunks))
+            failed_count = sum(1 for d in digests if not d)
+            if failed_count:
+                # Each failure is already logged individually above; this
+                # is the aggregate signal — "3 of 5 segments failed" is
+                # what actually tells you the reduce step is scoring off
+                # a badly-degraded picture of the call, which a single
+                # buried warning line per chunk doesn't communicate.
+                logger.warning(
+                    f"Lead analysis: {failed_count}/{len(digests)} segment digests "
+                    "failed — reduce step will score from a partial picture of the call"
                 )
-            if quality == "low":
-                caveats.append(
-                    "This transcript was flagged low-confidence by speech-to-text "
-                    "(very short/sparse) — scores may be less reliable than usual."
-                )
-            if roles_unreliable:
-                caveats.append(
-                    "Speaker separation on this recording was weak, so which lines belong "
-                    "to the telecaller is unverified — treat the telecaller scores as "
-                    "indicative only."
-                )
-            if caveats and not result.get("relevance_reason"):
-                result["relevance_reason"] = " ".join(caveats)
-            logger.info(f"Lead analysis ok: verdict={result['lead_verdict']} bant={result['bant_score']} "
-                        f"agent={result['agent_debrief']['total_score']} arc={len(arc)}")
-            return result
-        except Exception as e:
-            logger.error(f"Lead analysis failed: {e}", exc_info=True)
-            return None
+            # Scale with digest count like _sentiment already scales with
+            # turn count (line ~368) — the reduce prompt concatenates one
+            # block per digest, so a call with many segments starts with
+            # a larger prompt than _BASE_MAX_TOKENS was sized for, making
+            # it more likely to truncate on the very first attempt purely
+            # from segment count rather than genuine reasoning length.
+            reduce_budget = max(_BASE_MAX_TOKENS, len(digests) * 500)
+            return self._call(self._reduce_messages(digests, org_context, quality,
+                                                    roles_unreliable),
+                              _SCORING_SCHEMA, "record_analysis", max_tokens=reduce_budget)
 
-    # -- LLM calls (with light retry) --------------------------------------
+        # Sentiment is computed straight from `chunks` — it doesn't depend on
+        # scoring/digests at all, so run it concurrently with _score() instead
+        # of after it. Was previously sequential (scoring fully done, *then*
+        # sentiment started), wasting the entire sentiment phase's wall-clock
+        # time on every call.
+        with ThreadPoolExecutor(max_workers=2) as top_ex:
+            score_future = top_ex.submit(_in_context(_score))
+            sentiment_future = top_ex.submit(_in_context(self._sentiment), sentiment_chunks)
+            scoring = score_future.result()
+            arc, intent = sentiment_future.result()
+
+        result = self._assemble(scoring, arc, intent, turns)
+        # Both caveats below piggyback on relevance_reason, the one field
+        # that already renders on the mobile Score tab ("Relevance note:
+        # ..."), rather than adding a new field that would need a mobile
+        # change to ever be seen. Neither overrides a real answer from
+        # the model — they only fill a gap the model had no way to fill.
+        caveats = []
+        if not org_context:
+            # _SCORING_SYS explicitly tells the model to always set
+            # is_relevant=true with no org context — it has no basis to
+            # judge otherwise. That's the right default (guessing without
+            # grounding risks false-negative-ing a real lead), but it was
+            # previously silent: a genuine wrong-number/spam call got
+            # scored and marked "completed" exactly like a real lead, with
+            # nothing distinguishing "the AI checked and it's relevant"
+            # from "relevance was never checked at all".
+            caveats.append(
+                "No organisation knowledge base configured — every call "
+                "is scored without a relevance check."
+            )
+        if quality == "low":
+            caveats.append(
+                "This transcript was flagged low-confidence by speech-to-text "
+                "(very short/sparse) — scores may be less reliable than usual."
+            )
+        if roles_unreliable:
+            caveats.append(
+                "Speaker separation on this recording was weak, so which lines belong "
+                "to the telecaller is unverified — treat the telecaller scores as "
+                "indicative only."
+            )
+        if caveats and not result.get("relevance_reason"):
+            result["relevance_reason"] = " ".join(caveats)
+        logger.info(f"Lead analysis ok: verdict={result['lead_verdict']} bant={result['bant_score']} "
+                    f"agent={result['agent_debrief']['total_score']} arc={len(arc)}")
+        return result
+
+    # -- LLM calls -----------------------------------------------------------
 
     def _call(self, messages: List[Dict[str, str]], schema: Dict[str, Any], tool: str,
               max_tokens: int = _BASE_MAX_TOKENS) -> Dict[str, Any]:
-        last = None
-        budget = max_tokens
-        for attempt in range(_MAX_RETRIES + 1):
-            try:
-                if self.provider == "gemini":
-                    from app.utils.gemini import gemini_extract
-                    return gemini_extract(messages, schema=schema, tool_name=tool,
-                                          model=self.model, max_tokens=budget)
-                return sarvam_extract(messages, schema=schema, tool_name=tool,
-                                      model=self.model, max_tokens=budget)
-            except (SarvamTruncatedError, GeminiTruncatedError) as e:
-                # The model spent the entire budget on hidden reasoning and never
-                # reached the tool call. Not transient: re-issuing the identical
-                # request can only truncate identically, which is what used to
-                # happen — three attempts, three truncations, analysis returns
-                # None and the call is marked failed. Escalate and retry at once;
-                # nothing upstream needs time to recover. Applies equally to
-                # Gemini — it used to fall into the generic branch below and get
-                # 3 identical-budget retries guaranteed to fail identically.
-                last = e
-                if budget >= _MAX_TOKEN_CEILING:
-                    # Already at the ceiling — another identical request would
-                    # truncate identically, so stop rather than burn a third
-                    # multi-minute generation for the same result. Break to the
-                    # shared give-up path below so the failure still surfaces as
-                    # the RuntimeError every caller of _call already expects.
-                    logger.error(f"{tool} truncated at the {_MAX_TOKEN_CEILING}-token "
-                                 f"ceiling; giving up rather than retrying identically")
-                    break
-                budget = min(budget * _TOKEN_ESCALATION, _MAX_TOKEN_CEILING)
-                logger.warning(f"{tool} attempt {attempt + 1} truncated at "
-                               f"{e.max_tokens} tokens; retrying with {budget}")
-            except Exception as e:
-                last = e
-                logger.warning(f"{tool} attempt {attempt + 1} failed: {str(e)[:120]}")
-                time.sleep(_RETRY_BASE * (attempt + 1))
-        raise RuntimeError(f"{tool} failed after retries: {last}")
+        """One structured call through the gateway, which owns retries, the
+        truncation ladder (x2 up to _MAX_TOKEN_CEILING — sarvam-105b's context
+        is 128K total, so doubling from 32000 twice would ask for the whole
+        window), the circuit breaker and the ledger row."""
+        stage, prompt = _TOOL_STAGES.get(tool, (tool, _SCORING_PROMPT))
+        generation = gateway.get_provider(self.provider).generate_structured(
+            prompt=prompt, schema=schema, messages=messages,
+            input_text=messages[-1].get("content", "") if messages else "",
+            stage=stage, max_output_tokens=max_tokens, ceiling=_MAX_TOKEN_CEILING, model=self.model,
+        )
+        return generation.parsed
 
     def _sentiment(self, chunks: List[Dict[str, Any]]):
         """Per-turn sentiment + intent, mapped per chunk (in parallel) and concatenated.
@@ -542,7 +517,7 @@ class LeadAnalyzer:
                 return None
 
         with ThreadPoolExecutor(max_workers=_MAP_WORKERS) as ex:
-            outs = list(ex.map(one, chunks))
+            outs = list(ex.map(_in_context(one), chunks))
 
         arc: List[Dict[str, Any]] = []
         intent: List[Dict[str, Any]] = []
@@ -584,29 +559,7 @@ class LeadAnalyzer:
         """Renders the Organisation Knowledge Base as prompt context so scoring,
         relevance-filtering, and next-action suggestions are grounded in what this
         specific business actually sells — not generic sales-call heuristics."""
-        if not org_context:
-            return ""
-        services = ", ".join(org_context.get("services") or []) or "not specified"
-        usps = ", ".join(org_context.get("usps") or []) or "not specified"
-        competitors = ", ".join(org_context.get("competitors") or []) or "not specified"
-        languages = ", ".join(org_context.get("languages") or []) or "not specified"
-        pricing_min, pricing_max = org_context.get("pricing_min"), org_context.get("pricing_max")
-        if pricing_min is not None or pricing_max is not None:
-            pricing = f"{pricing_min or '?'} - {pricing_max or '?'}"
-        else:
-            pricing = "not specified"
-        return (
-            "\n\nORGANISATION CONTEXT:\n"
-            f"Business: {org_context.get('name') or 'unknown'} ({org_context.get('industry') or 'unspecified industry'})\n"
-            f"Website: {org_context.get('website_url') or 'not specified'}\n"
-            f"Services offered: {services}\n"
-            f"Pricing range: {pricing}\n"
-            f"Target audience: {org_context.get('target_audience') or 'not specified'}\n"
-            f"Brand voice: {org_context.get('brand_voice') or 'not specified'}\n"
-            f"Competitors: {competitors}\n"
-            f"Languages spoken: {languages}\n"
-            f"USPs: {usps}\n"
-        )
+        return render_org_context(org_context)
 
     @staticmethod
     def _quality_block(quality: Optional[str]) -> str:
@@ -716,38 +669,29 @@ class LeadAnalyzer:
 
     def _assemble(self, s: Dict[str, Any], arc: List[Dict[str, Any]], intent: List[Dict[str, Any]],
                   turns: List[Dict[str, Any]]) -> Dict[str, Any]:
-        def clamp(v, lo, hi):
-            try:
-                f = float(v)
-            except (TypeError, ValueError):
-                return lo
-            if not math.isfinite(f):   # guard inf/-inf/nan (OverflowError on int(round(inf)))
-                return lo
-            return max(lo, min(hi, int(round(f))))
+        def score(field: str) -> int:
+            return _bounded(s.get(field), SCORE_BOUNDS[field], field)
 
         bant = {
-            "budget": {"score": clamp(s.get("budget_score"), 0, 25), "reason": s.get("budget_reason") or ""},
-            "authority": {"score": clamp(s.get("authority_score"), 0, 25), "reason": s.get("authority_reason") or ""},
-            "need": {"score": clamp(s.get("need_score"), 0, 25), "reason": s.get("need_reason") or ""},
-            "timeline": {"score": clamp(s.get("timeline_score"), 0, 25), "reason": s.get("timeline_reason") or ""},
+            d: {"score": score(f"{d}_score"), "reason": s.get(f"{d}_reason") or ""} for d in BANT_DIMS
         }
         bant_score = sum(d["score"] for d in bant.values())  # SUM (0-100), not average
 
         debrief = {
             "strengths": s.get("strengths") or [],
             "improvements": s.get("improvements") or [],
-            "opening_score": clamp(s.get("opening_score"), 0, 20), "opening_note": s.get("opening_note") or "",
+            "opening_score": score("opening_score"), "opening_note": s.get("opening_note") or "",
             "opening_evidence": self._evidence(s.get("opening_evidence_turns"), turns),
-            "discovery_score": clamp(s.get("discovery_score"), 0, 20), "discovery_note": s.get("discovery_note") or "",
+            "discovery_score": score("discovery_score"), "discovery_note": s.get("discovery_note") or "",
             "discovery_evidence": self._evidence(s.get("discovery_evidence_turns"), turns),
-            "pitch_score": clamp(s.get("pitch_score"), 0, 20), "pitch_note": s.get("pitch_note") or "",
+            "pitch_score": score("pitch_score"), "pitch_note": s.get("pitch_note") or "",
             "pitch_evidence": self._evidence(s.get("pitch_evidence_turns"), turns),
-            "objection_handling_score": clamp(s.get("objection_handling_score"), 0, 20),
+            "objection_handling_score": score("objection_handling_score"),
             "objection_handling_note": s.get("objection_handling_note") or "",
             "objection_handling_evidence": self._evidence(s.get("objection_handling_evidence_turns"), turns),
-            "closing_score": clamp(s.get("closing_score"), 0, 20), "closing_note": s.get("closing_note") or "",
+            "closing_score": score("closing_score"), "closing_note": s.get("closing_note") or "",
             "closing_evidence": self._evidence(s.get("closing_evidence_turns"), turns),
-            "punctuality_score": clamp(s.get("punctuality_score"), 0, 10),
+            "punctuality_score": score("punctuality_score"),
             "punctuality_note": s.get("punctuality_note") or "",
             "punctuality_evidence": self._evidence(s.get("punctuality_evidence_turns"), turns),
             "script_compliance": self._script_compliance(s.get("script_compliance")),
@@ -1025,8 +969,21 @@ def get_analyzer() -> LeadAnalyzer:
     return _analyzer
 
 
-def analyze_call(transcript: Dict[str, Any], org_context: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    return get_analyzer().analyze(transcript, org_context=org_context)
+def analyze_call(transcript: Dict[str, Any], org_context: Optional[Dict[str, Any]] = None, *,
+                 call_id: Optional[str] = None, org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Returns None when analysis fails — the contract app/api/calls.py relies
+    on today (it then persists `empty_analysis()` with status FAILED).
+    # TODO(phase-4): switch calls.py to analyze_call_strict and stop writing zero rows.
+    """
+    return get_analyzer().analyze(transcript, org_context=org_context, call_id=call_id, org_id=org_id)
+
+
+def analyze_call_strict(transcript: Dict[str, Any], org_context: Optional[Dict[str, Any]] = None, *,
+                        call_id: Optional[str] = None, org_id: Optional[str] = None) -> Dict[str, Any]:
+    """Like `analyze_call` but raises `AnalysisFailed` (with the reason) instead
+    of returning None, so a failed analysis can be recorded as a failure
+    rather than materialised as an all-zero analysis."""
+    return get_analyzer().analyze_strict(transcript, org_context=org_context, call_id=call_id, org_id=org_id)
 
 
 def empty_analysis(reason: str = "Analysis unavailable") -> Dict[str, Any]:

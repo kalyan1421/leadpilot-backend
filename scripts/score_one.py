@@ -3,7 +3,7 @@ Score / inspect ONE call — so a developer can check the scores (and the exact
 system prompt that drives them) against a real recording.
 
 The base that makes every score behave the same way is the system prompt
-`_SCORING_SYS` in app/utils/lead_analyzer.py. This tool lets you see it and
+`app/ai/prompts/scoring.md` (versioned). This tool lets you see it and
 run it on any call.
 
 Usage:
@@ -34,7 +34,8 @@ except Exception:
     pass
 logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
-from app.utils.lead_analyzer import analyze_call, _SCORING_SYS, _SENTIMENT_SYS, _DIGEST_SYS
+from app.ai.prompts import load_prompt
+from app.utils.lead_analyzer import analyze_call
 
 _DIMS = [("opening", "Opening"), ("discovery", "Discovery"), ("pitch", "Pitch"),
          ("objection_handling", "Objection Handling"), ("closing", "Closing")]
@@ -113,12 +114,15 @@ def main():
     args = ap.parse_args()
 
     if args.prompt:
-        for title, p in [("SCORING (drives all scores)", _SCORING_SYS),
-                         ("SENTIMENT", _SENTIMENT_SYS), ("DIGEST (long calls)", _DIGEST_SYS)]:
+        # Prompts are versioned files under app/ai/prompts/; the version and
+        # hash printed here are what every llm_generations row carries.
+        for title, name in [("SCORING (drives all scores)", "scoring"),
+                            ("SENTIMENT", "sentiment"), ("DIGEST (long calls)", "digest")]:
+            p = load_prompt(name)
             print("=" * 72)
-            print(f"SYSTEM PROMPT — {title}")
+            print(f"SYSTEM PROMPT — {title}  [{p.name}@{p.version} sha256={p.short_sha}]")
             print("=" * 72)
-            print(p, "\n")
+            print(p.text, "\n")
 
     if args.text:
         print("[scoring ad-hoc transcript via the live model...]")

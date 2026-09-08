@@ -21,22 +21,19 @@ and cheap even with many calls.
 
 import logging
 import re
-import time
 from typing import Dict, Any, List, Optional
 
+from app.ai import gateway
+from app.ai.prompts import load_prompt
 from app.config import settings
-from app.utils.gemini import GeminiTruncatedError
-from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 logger = logging.getLogger(__name__)
 
-# Same light-retry shape as lead_analyzer.py/precall_brief.py — without this,
-# a single transient Sarvam error (rate limit, timeout) permanently
-# regressed a contact's real, multi-call memory bubble back to "no history
-# yet" (see build()'s failure path below), since this rebuild runs after
-# every call analysed for that contact.
-_MAX_RETRIES = 2
-_RETRY_BASE = 2.0
+# Retries are gateway policy (transient failures back off; truncations
+# escalate). Without retries a single transient error permanently regressed
+# a contact's real, multi-call memory bubble back to "no history yet" (see
+# build()'s failure path below), since this rebuild runs after every call.
+_MAX_RETRIES = gateway.MAX_RETRIES
 
 # sarvam-105b is a REASONING model: hidden reasoning tokens come out of the SAME
 # max_tokens budget as the answer. Measured 2026-08-31 against six real analysed
@@ -47,7 +44,7 @@ _RETRY_BASE = 2.0
 # is free, only generated tokens are billed. Same fix as lead_analyzer.py and
 # precall_brief.py.
 _BASE_MAX_TOKENS = 8000
-_TOKEN_ESCALATION = 2
+_TOKEN_ESCALATION = gateway.TOKEN_ESCALATION
 
 # Bounds the memory-bubble prompt to the most recent N calls regardless of how many
 # total calls a contact has had. Without this, a high-touch lead's every new call
@@ -67,46 +64,12 @@ FACT_CATEGORIES = [
     "personal",        # gray    — "Works in IT, has a 4-year-old"
 ]
 
-_MEMORY_PROMPT = """You are building a cumulative MEMORY BUBBLE for a sales prospect.
-You are given the AI analysis of the {shown_desc} calls made to this person so far, in order.
-Synthesise a single, deduplicated, up-to-date memory of what matters about THIS prospect.
-
-When a later call updates an earlier fact (budget changed, objection resolved), keep ONLY
-the latest version. Attribute each fact to the call number it most recently came from.
-
-CALLS (oldest first):
-{calls_block}
-
-Record the result with the given tool. The shape below documents what each field
-means (the tool schema enforces it — do not wrap anything in markdown):
-
-{{
-  "facts": [
-    {{"category": "budget|concern|decision_maker|preference|commitment|objection|personal",
-      "text": "short fact in plain language, max 12 words",
-      "call_index": 2,
-      "confidence": "high|medium|low"}}
-  ],
-  "cumulative_bant": {{
-    "budget": {{"score": 0, "note": "latest budget signal"}},
-    "authority": {{"score": 0, "note": "who decides"}},
-    "need": {{"score": 0, "note": "core need"}},
-    "timeline": {{"score": 0, "note": "when they'll decide"}}
-  }},
-  "running_verdict": "Hot|Warm|Cold|Junk",
-  "sentiment_trend": "improving|declining|flat|mixed",
-  "open_objections": ["unresolved objection 1"],
-  "pending_commitments": ["promise that is not yet fulfilled"],
-  "next_call_strategy": "one sentence: how the agent should open the next call",
-  "headline": "one line summary of this prospect's state"
-}}
-
-Rules:
-- Max 8 facts. Prioritise budget, decision_maker, concern, commitment.
-- call_index is 1-based and must reference a call shown above.
-- cumulative_bant scores are 0-25 each, reflecting the BEST evidence across all calls.
-- If only one call exists, still produce the full structure.
-"""
+# Versioned in app/ai/prompts/memory.md — a str.format template taking
+# {shown_desc} and {calls_block}. The one-line system message stays here: it
+# carries no instructions, the template is the prompt.
+_MEMORY_PROMPT_FILE = load_prompt("memory")
+_MEMORY_PROMPT = _MEMORY_PROMPT_FILE.text
+_MEMORY_SYSTEM = "You synthesise cumulative sales memory for a prospect."
 
 # Schema for FORCED tool-calling (guaranteed-valid JSON — plain-prompt JSON is unreliable
 # on Sarvam's reasoning models, same reason the analyzer uses tool-calling).
@@ -120,10 +83,10 @@ _MEMORY_SCHEMA = {
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
         }, "required": ["category", "text"]}},
         "cumulative_bant": {"type": "object", "properties": {
-            "budget": {"type": "object", "properties": {"score": {"type": "integer"}, "note": {"type": "string"}}},
-            "authority": {"type": "object", "properties": {"score": {"type": "integer"}, "note": {"type": "string"}}},
-            "need": {"type": "object", "properties": {"score": {"type": "integer"}, "note": {"type": "string"}}},
-            "timeline": {"type": "object", "properties": {"score": {"type": "integer"}, "note": {"type": "string"}}},
+            d: {"type": "object", "properties": {
+                "score": {"type": "integer", "minimum": 0, "maximum": 25},
+                "note": {"type": "string"},
+            }} for d in ("budget", "authority", "need", "timeline")
         }},
         "running_verdict": {"type": "string", "enum": ["Hot", "Warm", "Cold", "Junk"]},
         "sentiment_trend": {"type": "string", "enum": ["improving", "declining", "flat", "mixed"]},
@@ -145,13 +108,16 @@ class MemoryBubbleBuilder:
         # brain across the three features that read the same contact history,
         # and an outage on the unselected provider that nothing explained.
         self.provider = (settings.reasoning_provider or "sarvam").lower()
-        self.model = settings.gemini_model if self.provider == "gemini" else settings.sarvam_chat_model
+        self.model = gateway.get_provider(self.provider).default_model()
 
-    def build(self, contact_key: str, calls: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def build(self, contact_key: str, calls: List[Dict[str, Any]], *,
+              org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         calls: list (oldest first) of dicts:
           {"call_id", "timestamp", "analysis": <lead_analysis dict>}
         Returns the memory bubble dict, or None if it couldn't be built.
+        `org_id` only labels the ledger row; the newest call's id is the
+        call_id the generation is attributed to.
 
         Deliberately returns None (not a minimal/empty bubble) on failure —
         this runs after EVERY call analysed for a contact, and every caller
@@ -177,7 +143,8 @@ class MemoryBubbleBuilder:
             logger.info(
                 f"Building memory bubble for {contact_key} from {len(recent_calls)}/{total_calls} call(s)"
             )
-            data = self._call(calls_block, shown_desc)
+            with gateway.generation_context(call_id=calls[-1].get("call_id"), org_id=org_id):
+                data = self._call(calls_block, shown_desc)
             if not data:
                 return None
 
@@ -192,41 +159,19 @@ class MemoryBubbleBuilder:
             return None
 
     def _call(self, calls_block: str, shown_desc: str) -> Optional[Dict[str, Any]]:
-        """LLM call with a light retry — see the module-level comment on
-        _MAX_RETRIES for why this exists."""
-        last: Optional[Exception] = None
-        budget = _BASE_MAX_TOKENS
-        for attempt in range(_MAX_RETRIES + 1):
-            messages = [
-                {"role": "system", "content": "You synthesise cumulative sales memory for a prospect."},
-                {
-                    "role": "user",
-                    "content": _MEMORY_PROMPT.format(calls_block=calls_block, shown_desc=shown_desc),
-                },
-            ]
-            try:
-                if self.provider == "gemini":
-                    from app.utils.gemini import gemini_extract
-                    return gemini_extract(messages, schema=_MEMORY_SCHEMA, tool_name="record_memory",
-                                          model=self.model, max_tokens=budget)
-                return sarvam_extract(messages, schema=_MEMORY_SCHEMA, tool_name="record_memory",
-                                      model=self.model, max_tokens=budget)
-            except (SarvamTruncatedError, GeminiTruncatedError) as e:
-                # Not transient — the model spent the budget thinking and never
-                # reached the tool call, so an identical retry can only truncate
-                # identically. Escalate and go again immediately; nothing
-                # upstream needs time to recover.
-                last = e
-                budget *= _TOKEN_ESCALATION
-                logger.warning(f"memory_bubble attempt {attempt + 1} truncated at "
-                               f"{e.max_tokens} tokens; retrying with {budget}")
-            except Exception as e:
-                last = e
-                logger.warning(f"memory_bubble attempt {attempt + 1} failed: {str(e)[:120]}")
-                if attempt < _MAX_RETRIES:
-                    time.sleep(_RETRY_BASE * (attempt + 1))
-        logger.error(f"memory_bubble failed after retries: {last}")
-        return None
+        """One structured call through the gateway (retries, x2 truncation
+        ladder 8k -> 16k -> 32k, breaker, ledger). Returns None after the
+        gateway gives up — build() then leaves the stored bubble untouched."""
+        user = _MEMORY_PROMPT.format(calls_block=calls_block, shown_desc=shown_desc)
+        messages = [{"role": "system", "content": _MEMORY_SYSTEM}, {"role": "user", "content": user}]
+        try:
+            return gateway.get_provider(self.provider).generate_structured(
+                prompt=_MEMORY_PROMPT_FILE, schema=_MEMORY_SCHEMA, messages=messages, input_text=user,
+                stage="memory", max_output_tokens=_BASE_MAX_TOKENS, model=self.model,
+            ).parsed
+        except Exception as e:  # noqa: BLE001 — gateway already retried; report and degrade
+            logger.error(f"memory_bubble failed after retries: {e}")
+            return None
 
     # ------------------------------------------------------------------
 
@@ -297,8 +242,9 @@ def get_builder() -> MemoryBubbleBuilder:
     return _builder
 
 
-def build_memory_bubble(contact_key: str, calls: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    return get_builder().build(contact_key, calls)
+def build_memory_bubble(contact_key: str, calls: List[Dict[str, Any]], *,
+                        org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    return get_builder().build(contact_key, calls, org_id=org_id)
 
 
 def contact_key_from_call_id(call_id: str) -> str:

@@ -144,7 +144,7 @@ def test_upload_pipeline_completes_end_to_end_and_scores(client, db_session, mon
     token = founder["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract):
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract):
         res = _upload(client, token)
 
     assert res.status_code == 202, res.text
@@ -190,7 +190,7 @@ def test_transient_stt_failure_retries_and_succeeds(client, db_session, monkeypa
         return dict(_GOOD_TRANSCRIPT)
 
     with patch.object(sarvam, "transcribe_file", side_effect=_flaky_transcribe_file), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload(client, token, content=b"ID3flaky bytes", phone="+919876500002")
 
@@ -226,7 +226,7 @@ def test_empty_transcript_skips_analysis_entirely(client, db_session, monkeypatc
         return _canned_sarvam_extract(*args, **kwargs)
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(empty_result)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_tracking_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_tracking_extract), \
          patch("time.sleep", return_value=None):
         res = _upload(client, token, content=b"ID3silent recording", phone="+919876500003")
 
@@ -266,7 +266,7 @@ def test_upload_persists_capture_source(client, db_session, monkeypatch, tmp_pat
     token = _register_founder(client)["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload_with_source(
             client, token, "auto_detected_realtime",
@@ -283,7 +283,7 @@ def test_upload_without_capture_source_stores_null(client, db_session, monkeypat
     token = _register_founder(client)["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload_with_source(client, token, None, phone="+919876500011", content=b"ID3legacy client call")
 
@@ -299,7 +299,7 @@ def test_unknown_capture_source_is_stored_as_null_not_rejected(client, db_sessio
     token = _register_founder(client)["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload_with_source(
             client, token, "something_new", phone="+919876500012", content=b"ID3unknown source call",
@@ -445,7 +445,7 @@ def test_a_genuinely_valid_wav_recording_is_accepted(client, db_session, monkeyp
     wav_bytes = b"RIFF" + b"\x00\x00\x00\x00" + b"WAVE" + b"fake pcm data follows"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload(client, token, content=wav_bytes, filename="call.wav", phone="+919876500024")
 
@@ -462,7 +462,7 @@ def test_duplicate_upload_reflects_the_original_calls_actual_status(client, db_s
     same_bytes = b"ID3already finished recording"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         first = _upload(client, token, content=same_bytes, phone="+919876500025")
     assert first.status_code == 202, first.text
@@ -487,7 +487,7 @@ def test_duplicate_upload_sequential_returns_same_call_id(client, db_session, mo
     same_bytes = b"ID3identical recording bytes"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         first = _upload(client, token, content=same_bytes, phone="+919876500020")
         assert first.status_code == 202, first.text
@@ -518,7 +518,7 @@ def test_duplicate_upload_race_falls_back_to_db_constraint(client, db_session, m
     same_bytes = b"ID3raced recording bytes"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         first = _upload(client, token, content=same_bytes, phone="+919876500021")
     assert first.status_code == 202, first.text
@@ -543,7 +543,7 @@ def test_duplicate_upload_race_falls_back_to_db_constraint(client, db_session, m
         return original_first(self)
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None), \
          patch.object(Query, "first", _blind_to_existing_hash):
         second = _upload(client, token, content=same_bytes, phone="+919876500021")

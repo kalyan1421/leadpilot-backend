@@ -724,3 +724,5 @@ class ClientVisitService(Base):
 
     def __repr__(self):
         return f"<ClientVisitService(name='{self.service_name}', visit_id='{self.visit_id}')>"
+
+from app.models_llm import LlmGeneration  # noqa: E402,F401

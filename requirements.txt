@@ -26,3 +26,6 @@ redis>=5.0.0
 # Optional error reporting. Initialised only when SENTRY_DSN is set (app/main.py);
 # the [fastapi] extra pulls in the Starlette/FastAPI integrations.
 sentry-sdk[fastapi]>=2.0.0
+# Optional LLM tracing. Only used when LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
+# are set (see app/ai/tracing.py); the gateway is a no-op without it.
+# langfuse>=2.0.0

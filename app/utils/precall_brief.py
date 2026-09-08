@@ -9,10 +9,9 @@ when they exist, this specific contact's memory bubble (facts, BANT,
 open objections, pending commitments, running verdict) and any note left on
 their pending follow-up.
 
-Same design as LeadAnalyzer / MemoryBubbleBuilder: forced tool-calling via
-sarvam_extract/gemini_extract so output is schema-valid JSON, never
-parse-and-pray. Provider follows settings.reasoning_provider, same switch the
-analyzer uses.
+Same design as LeadAnalyzer / MemoryBubbleBuilder: one structured call through
+app.ai.gateway so output is schema-valid JSON, never parse-and-pray. Provider
+follows settings.reasoning_provider, same switch the analyzer uses.
 
 Without a memory bubble (brand-new lead, zero calls yet) this still produces
 a sensible cold-open brief from the org KB alone — a lead's very first call
@@ -20,16 +19,15 @@ is exactly when a script matters most.
 """
 
 import logging
-import time
 from typing import Any, Dict, List, Optional
 
+from app.ai import gateway
+from app.ai.prompts import load_prompt, render_org_context
 from app.config import settings
-from app.utils.sarvam import SarvamTruncatedError, sarvam_extract
 
 logger = logging.getLogger(__name__)
 
-_MAX_RETRIES = 2
-_RETRY_BASE = 2.0
+_MAX_RETRIES = gateway.MAX_RETRIES
 
 # sarvam-105b is a REASONING model: hidden reasoning tokens come out of the SAME
 # max_tokens budget as the answer. This brief's schema is the largest one in the
@@ -46,7 +44,7 @@ _RETRY_BASE = 2.0
 # ceiling to guess right — see _call. Unused budget costs nothing; only tokens
 # actually generated are billed.
 _MAX_TOKENS = 8000
-_TOKEN_ESCALATION = 2
+_TOKEN_ESCALATION = gateway.TOKEN_ESCALATION
 
 _BRIEF_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -80,35 +78,18 @@ _BRIEF_SCHEMA: Dict[str, Any] = {
     "required": ["opening_line", "key_points", "steps", "checklist"],
 }
 
-_BRIEF_SYS = (
-    "You are preparing an Indian telecaller to make (or continue) a sales call, grounded "
-    "STRICTLY in the ORGANISATION CONTEXT below — never invent services, pricing, or a business "
-    "type the org doesn't have. Produce a short, practical pre-call brief:\n"
-    "- opening_line: ONE natural spoken line to start the call, referencing this specific "
-    "contact's situation if known, else a warm generic opener for this business.\n"
-    "- key_points: 3-5 short talking points the telecaller must raise this call — grounded in "
-    "the org's services/USPs and, if known, this contact's stated needs/objections/commitments. "
-    "Each under 14 words.\n"
-    "- steps: an ordered call flow of 4-6 steps (e.g. opening, discovery, pitch, objection "
-    "handling, closing — but phrase titles naturally for THIS business, not literally those "
-    "words). Each step: a short title (2-4 words) and a one-sentence subtitle telling the "
-    "telecaller what to actually do/ask at that point, tailored to this contact when known.\n"
-    "- objections: 2-4 objections this contact is likely to raise (prioritise any already-known "
-    "open objections), each with a short suggested response grounded in the org's USPs/pricing/"
-    "competitors. If nothing is known yet, use the most common objections for this industry.\n"
-    "- checklist: 3-6 short imperative prep items the telecaller should confirm/do THIS call — "
-    "grounded in what this org actually needs to qualify a lead (NOT generic real-estate items "
-    "unless the org genuinely is real estate). If there is a pending follow-up note or "
-    "commitment from a prior call, include a checklist item to close that loop specifically.\n"
-    "Keep everything concise, spoken-language, and specific to the org's industry — a cosmetic "
-    "clinic's checklist looks nothing like a real-estate broker's."
-)
+_BRIEF_PROMPT = load_prompt("brief")
+_BRIEF_SYS = _BRIEF_PROMPT.text
+
+# What the brief says when there is no org KB at all (the analyzer's block
+# is simply absent in that case — its prompt defaults is_relevant=true).
+_NO_ORG_CONTEXT = "\n\nORGANISATION CONTEXT: none configured — write a generic but professional brief."
 
 
 class PreCallBriefGenerator:
     def __init__(self):
         self.provider = (settings.reasoning_provider or "sarvam").lower()
-        self.model = settings.gemini_model if self.provider == "gemini" else settings.sarvam_chat_model
+        self.model = gateway.get_provider(self.provider).default_model()
 
     def generate(
         self,
@@ -118,10 +99,13 @@ class PreCallBriefGenerator:
         org_context: Optional[Dict[str, Any]] = None,
         memory: Optional[Dict[str, Any]] = None,
         follow_up_note: Optional[str] = None,
+        org_id: Optional[str] = None,
+        call_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         try:
             messages = self._messages(lead_name, intent_bucket, org_context, memory, follow_up_note)
-            data = self._call(messages)
+            with gateway.generation_context(call_id=call_id, org_id=org_id):
+                data = self._call(messages)
             if not data:
                 return None
             return self._sanitise(data)
@@ -129,55 +113,26 @@ class PreCallBriefGenerator:
             logger.error(f"Pre-call brief generation failed for {lead_name!r}: {e}", exc_info=True)
             return None
 
-    # -- LLM call (with light retry) ---------------------------------------
+    # -- LLM call ------------------------------------------------------------
 
     def _call(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
-        last = None
-        budget = _MAX_TOKENS
-        for attempt in range(_MAX_RETRIES + 1):
-            try:
-                if self.provider == "gemini":
-                    from app.utils.gemini import gemini_extract
-                    return gemini_extract(messages, schema=_BRIEF_SCHEMA, tool_name="record_precall_brief",
-                                          model=self.model, max_tokens=budget)
-                return sarvam_extract(messages, schema=_BRIEF_SCHEMA, tool_name="record_precall_brief",
-                                      model=self.model, max_tokens=budget)
-            except SarvamTruncatedError as e:
-                # Not transient: the model spent the whole budget thinking. Re-issuing
-                # the same request would burn another minute to fail identically, so
-                # escalate the budget and go again immediately (no backoff — nothing
-                # upstream needs time to recover).
-                last = e
-                budget *= _TOKEN_ESCALATION
-                logger.warning(f"precall_brief attempt {attempt + 1} truncated at "
-                               f"{e.max_tokens} tokens; retrying with {budget}")
-            except Exception as e:
-                last = e
-                logger.warning(f"precall_brief attempt {attempt + 1} failed: {str(e)[:120]}")
-                time.sleep(_RETRY_BASE * (attempt + 1))
-        raise RuntimeError(f"precall_brief failed after retries: {last}")
+        """One structured call through the gateway: transient retries with
+        backoff, and a x2 truncation ladder (8k -> 16k -> 32k) that now works
+        on BOTH providers — the old Gemini transport floored every request at
+        32,768 tokens, so its ladder was three identical attempts, and this
+        module only caught Sarvam's truncation error in the first place."""
+        return gateway.get_provider(self.provider).generate_structured(
+            prompt=_BRIEF_PROMPT, schema=_BRIEF_SCHEMA, messages=messages,
+            input_text=messages[-1].get("content", "") if messages else "",
+            stage="brief", max_output_tokens=_MAX_TOKENS, model=self.model,
+        ).parsed
 
     # -- prompt building ------------------------------------------------
 
     @staticmethod
     def _org_block(org_context: Optional[Dict[str, Any]]) -> str:
-        if not org_context:
-            return "\n\nORGANISATION CONTEXT: none configured — write a generic but professional brief."
-        services = ", ".join(org_context.get("services") or []) or "not specified"
-        usps = ", ".join(org_context.get("usps") or []) or "not specified"
-        competitors = ", ".join(org_context.get("competitors") or []) or "not specified"
-        pricing_min, pricing_max = org_context.get("pricing_min"), org_context.get("pricing_max")
-        pricing = f"{pricing_min or '?'} - {pricing_max or '?'}" if (pricing_min or pricing_max) else "not specified"
-        return (
-            "\n\nORGANISATION CONTEXT:\n"
-            f"Business: {org_context.get('name') or 'unknown'} ({org_context.get('industry') or 'unspecified industry'})\n"
-            f"Services offered: {services}\n"
-            f"Pricing range: {pricing}\n"
-            f"Target audience: {org_context.get('target_audience') or 'not specified'}\n"
-            f"Brand voice: {org_context.get('brand_voice') or 'not specified'}\n"
-            f"Competitors: {competitors}\n"
-            f"USPs: {usps}\n"
-        )
+        # The same block the analyzer renders — one template, one renderer.
+        return render_org_context(org_context, empty=_NO_ORG_CONTEXT)
 
     @staticmethod
     def _memory_block(memory: Optional[Dict[str, Any]]) -> str:
@@ -261,8 +216,10 @@ def generate_precall_brief(
     org_context: Optional[Dict[str, Any]] = None,
     memory: Optional[Dict[str, Any]] = None,
     follow_up_note: Optional[str] = None,
+    org_id: Optional[str] = None,
+    call_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     return get_generator().generate(
         lead_name=lead_name, intent_bucket=intent_bucket, org_context=org_context,
-        memory=memory, follow_up_note=follow_up_note,
+        memory=memory, follow_up_note=follow_up_note, org_id=org_id, call_id=call_id,
     )

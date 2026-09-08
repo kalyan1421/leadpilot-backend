@@ -23,6 +23,12 @@ import pytest
 import app.utils.lead_analyzer as lead_analyzer
 from app.utils.lead_analyzer import _BASE_MAX_TOKENS, LeadAnalyzer
 from app.utils.sarvam import SarvamTruncatedError
+import app.utils.sarvam as sarvam
+import time
+
+# Phase 2 (2026-09-08): every analysis call goes through app.ai.gateway, so the
+# stub target is the TRANSPORT (app.utils.sarvam.sarvam_extract) and backoff
+# sleeps are the gateway's `time.sleep` — the intent of each test is unchanged.
 
 _SCHEMA = {"type": "object", "properties": {"lead_verdict": {"type": "string"}}}
 
@@ -35,15 +41,15 @@ def test_base_budget_clears_a_measured_real_call():
 def test_truncation_escalates_the_budget_instead_of_repeating_the_request(monkeypatch):
     budgets = []
 
-    def fake_extract(messages, *, schema, tool_name, model, max_tokens):
+    def fake_extract(messages, *, schema, tool_name, model, max_tokens, **kw):
         budgets.append(max_tokens)
         if len(budgets) < 2:
             raise SarvamTruncatedError("truncated", max_tokens=max_tokens,
                                        completion_tokens=max_tokens)
         return {"lead_verdict": "Warm"}
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", fake_extract)
-    monkeypatch.setattr(lead_analyzer.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(sarvam, "sarvam_extract", fake_extract)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
 
     result = LeadAnalyzer()._call([{"role": "user", "content": "hi"}], _SCHEMA, "record_analysis")
 
@@ -69,13 +75,13 @@ def test_a_truncating_provider_is_eventually_given_up_on(monkeypatch):
     particular attempt count."""
     attempts = []
 
-    def always_truncates(messages, *, schema, tool_name, model, max_tokens):
+    def always_truncates(messages, *, schema, tool_name, model, max_tokens, **kw):
         attempts.append(max_tokens)
         raise SarvamTruncatedError("truncated", max_tokens=max_tokens,
                                    completion_tokens=max_tokens)
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", always_truncates)
-    monkeypatch.setattr(lead_analyzer.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(sarvam, "sarvam_extract", always_truncates)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
 
     with pytest.raises(RuntimeError, match="failed after retries"):
         LeadAnalyzer()._call([{"role": "user", "content": "hi"}], _SCHEMA, "record_analysis")
@@ -97,14 +103,14 @@ def test_an_ordinary_failure_still_backs_off_rather_than_escalating(monkeypatch)
     budgets = []
     slept = []
 
-    def flaky(messages, *, schema, tool_name, model, max_tokens):
+    def flaky(messages, *, schema, tool_name, model, max_tokens, **kw):
         budgets.append(max_tokens)
         if len(budgets) < 2:
             raise RuntimeError("connection reset")
         return {"lead_verdict": "Hot"}
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", flaky)
-    monkeypatch.setattr(lead_analyzer.time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(sarvam, "sarvam_extract", flaky)
+    monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
 
     result = LeadAnalyzer()._call([{"role": "user", "content": "hi"}], _SCHEMA, "record_analysis")
 

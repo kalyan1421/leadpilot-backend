@@ -68,6 +68,24 @@ def _block_live_sarvam_calls(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_ai_gateway(monkeypatch):
+    """Phase 2 moved every LLM call behind app.ai.gateway, which (a) writes one
+    `llm_generations` row per attempt on its own SessionLocal and (b) keeps a
+    per-provider circuit breaker. Both leak across tests: the ledger would
+    reach the REAL configured database from tests that never open the
+    in-memory one, and five stubbed failures in one test would open the
+    breaker for the next. Ledger off by default (the ledger tests re-enable it
+    against `db_session`), breaker/semaphore state reset per test."""
+    from app.ai import gateway, tracing
+
+    monkeypatch.setenv("AI_LEDGER_ENABLED", "0")
+    gateway.reset_resilience_state()
+    tracing.reset_for_tests()
+    yield
+    gateway.reset_resilience_state()
+
+
+@pytest.fixture(autouse=True)
 def _disable_rate_limiter():
     """The rate limiter keeps its counters in a process-wide in-memory store
     that the single imported `app` shares across every test. Without this,
