@@ -20,8 +20,9 @@ slowapi>=0.1.9
 # what a small reader does; .csv/.tsv go through the stdlib csv module.
 openpyxl>=3.1.0
 firebase-admin>=6.5.0
-# Optional rate-limit storage backend. Required only when RATELIMIT_STORAGE_URI
-# points at Redis; the limiter falls back to in-memory storage when it is unset.
+# Shared Redis: Celery broker/result backend, rate-limit storage and the brief
+# locks (app/workers). One REDIS_URL configures all three; with it unset the
+# app runs Celery in eager mode with in-memory limiter/locks (dev only).
 redis>=5.0.0
 # Optional error reporting. Initialised only when SENTRY_DSN is set (app/main.py);
 # the [fastapi] extra pulls in the Starlette/FastAPI integrations.
@@ -29,3 +30,4 @@ sentry-sdk[fastapi]>=2.0.0
 # Optional LLM tracing. Only used when LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
 # are set (see app/ai/tracing.py); the gateway is a no-op without it.
 # langfuse>=2.0.0
+celery[redis]>=5.4

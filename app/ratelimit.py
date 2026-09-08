@@ -9,7 +9,9 @@ one worker's process, so N workers give an attacker N times the limit, and Rende
 spins an idle instance down — a brute-forcer just waits out the cold start and
 gets a fresh counter. RATELIMIT_STORAGE_URI points the same limiter at a shared
 backend (e.g. redis://...) so the limit is real and survives restarts, without a
-code change when Redis is provisioned.
+code change when Redis is provisioned. It falls back to REDIS_URL, so the one
+variable that configures the Celery broker and the brief locks (see
+app/workers) configures this too.
 """
 
 import os
@@ -26,7 +28,9 @@ from app.config import settings
 # wiring (like the storage URI itself), not an application setting any request
 # handler reads. Unset/blank -> slowapi's in-memory default, which keeps local
 # dev and the test suite working with no Redis running.
-RATELIMIT_STORAGE_URI = (os.environ.get("RATELIMIT_STORAGE_URI") or "").strip()
+RATELIMIT_STORAGE_URI = (
+    os.environ.get("RATELIMIT_STORAGE_URI") or os.environ.get("REDIS_URL") or ""
+).strip()
 
 
 def _client_ip(request: Request) -> str:

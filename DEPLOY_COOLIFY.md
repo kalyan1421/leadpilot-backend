@@ -139,3 +139,25 @@ Then point the Flutter app / web portal at the new `NEXT_PUBLIC_API_URL` and tes
 - Every `git push` to `main` auto-deploys (enable "Auto Deploy" on the resource, on by default).
 - Set `CORS_ORIGINS` the moment you know the deployed frontend URL — a wrong/missing origin is the #1 cause of "works in curl, fails in browser".
 - Turn on Coolify's scheduled backups only if you add a Coolify-managed Postgres later; with Supabase, backups are Supabase's job.
+
+## Step 7 — Workers (Celery + Redis)
+
+Since Phase 1 of the architecture plan the transcribe/analyse pipeline, memory rebuilds and
+pre-call briefs run on a Celery worker (`app/workers/`). On Coolify:
+
+1. Add a **Redis** resource (any Redis 6+; set `maxmemory-policy noeviction` — a broker must
+   never evict queued jobs) and put its URL in the web service env as `REDIS_URL`.
+   The same variable also backs the rate limiter and the brief locks.
+2. Add a second service from the **same repo/Dockerfile** with the start command overridden:
+
+   ```
+   celery -A app.workers.celery_app worker -Q default,stt,llm,translate,memory --concurrency=4 -l info
+   ```
+
+   Give it the same env as the web service (`DATABASE_URL`, `SARVAM_API_KEYS`, `GEMINI_API_KEYS`,
+   `SUPABASE_*`, `STORAGE_MODE=supabase`, `REDIS_URL`). No port, no health check.
+3. `STORAGE_MODE=local` does not work across two containers — the worker cannot see the web
+   container's disk. Use Supabase Storage (Step 2).
+
+If `REDIS_URL` is unset the web service runs the tasks itself (eager mode). That keeps a single
+container working but is a development mode: a redeploy loses in-flight work.
