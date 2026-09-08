@@ -1,6 +1,6 @@
 """Regression cover for GET /api/calls/{call_id}/audio's storage-scheme
 dispatch fix (commit 0c2381d, 2026-08-21): the endpoint must dispatch on the
-STORED URL's own scheme (local:// / supabase:// / s3), not on the server's
+STORED URL's own scheme (local:// / supabase://), not on the server's
 configured `settings.storage_mode` — so a server can still serve a
 foreign-scheme row, and an orphaned local:// row (file only ever existed on
 some OTHER machine) gets a clear, specific 404 instead of a generic one.
@@ -60,19 +60,16 @@ def test_serves_a_local_row_even_when_server_is_configured_for_supabase_mode(
     call_id = "call_localrow_0001"
     _seed_call_with_real_local_file(db_session, org_id, call_id, b"ID3realaudiobytes")
 
-    # Simulate "this server is configured for supabase mode": the module-level
-    # s3_manager singleton is whatever storage_mode picked at import time
-    # (local, per .env) — swap it for a stand-in that would blow up if the
-    # endpoint mistakenly dispatched off IT instead of the row's own URL
-    # scheme, proving the dispatch really is scheme-based, not config-based.
-    class _ExplodingIfUsed:
-        def __getattr__(self, name):
-            raise AssertionError(
-                "endpoint must not consult the server's configured storage "
-                "manager for a local:// row — dispatch is by URL scheme"
-            )
+    # Simulate "this server is configured for supabase mode": swap the
+    # configured-backend lookup for one that blows up if consulted, proving
+    # the endpoint dispatches on the row's own URL scheme, not on config.
+    def _exploding_get_storage():
+        raise AssertionError(
+            "endpoint must not consult the server's configured storage "
+            "backend for a local:// row — dispatch is by URL scheme"
+        )
 
-    monkeypatch.setattr(calls_api, "s3_manager", _ExplodingIfUsed())
+    monkeypatch.setattr(calls_api, "get_storage", _exploding_get_storage)
     monkeypatch.setattr(calls_api.settings, "storage_mode", "supabase")
 
     res = client.get(f"/api/calls/{call_id}/audio", headers={"Authorization": f"Bearer {token}"})

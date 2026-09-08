@@ -30,7 +30,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.config import settings
 from app.database import SessionLocal
 from app.models import AudioCall
-from app.utils.local_storage import local_storage_manager
+from app.storage import StorageError, backend_for_scheme
+from app.storage.formats import content_type_for, extension_of
+from app.storage.supabase import SupabaseStorage
 
 
 def migrate(dry_run: bool = False):
@@ -41,8 +43,8 @@ def migrate(dry_run: bool = False):
         )
         sys.exit(1)
 
-    from app.utils.supabase_storage import SupabaseStorageManager
-    supabase_manager = SupabaseStorageManager()
+    local = backend_for_scheme("local")
+    supabase = SupabaseStorage()
 
     db = SessionLocal()
     try:
@@ -61,21 +63,25 @@ def migrate(dry_run: bool = False):
         migrated, missing, failed = [], [], []
         for call in rows:
             call_id = call.call_id
-            source_path = local_storage_manager.get_audio_file_path(call_id)
+            source_url = local.find(call_id)
 
-            if not source_path:
+            if not source_url:
                 print(f"  [MISSING] {call_id}: no local file at {call.audio_file_url!r} on this machine — unrecoverable here, skipping.")
                 missing.append(call_id)
                 continue
 
+            source_path = local.resolve_to_path(source_url)
             if dry_run:
                 print(f"  [DRY-RUN] {call_id}: would upload {source_path} -> Supabase Storage")
                 migrated.append(call_id)
                 continue
 
-            new_url = supabase_manager.save_audio_file(source_path, call_id)
-            if not new_url:
-                print(f"  [FAILED]  {call_id}: upload to Supabase Storage failed (see log above)")
+            ext = extension_of(source_url)
+            try:
+                with open(source_path, "rb") as fh:
+                    new_url = supabase.put(call_id, fh, ext=ext, content_type=content_type_for(ext))
+            except StorageError as exc:
+                print(f"  [FAILED]  {call_id}: upload to Supabase Storage failed: {exc}")
                 failed.append(call_id)
                 continue
 
