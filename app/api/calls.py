@@ -4,7 +4,6 @@ import logging
 import os
 import re
 import tempfile
-import threading
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -26,6 +25,16 @@ from app.utils.push_notifications import send_push_to_user
 from app.utils.lead_ids import lead_display_id
 from app.config import settings
 from app.api.auth import get_current_user as _get_current_user
+from app.workers import locks as _locks
+from app.workers.dispatch import EAGER_CONCURRENCY, enqueue, is_eager
+from app.workers.tasks import (
+    BRIEF_JOB_PREFIX,
+    MEMORY_JOB_PREFIX,
+    brief_job_key,
+    build_precall_brief,
+    process_recording,
+    rebuild_memory,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,18 +69,24 @@ _MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 # retryable failure instead of an indefinitely blocked pipeline thread.
 _SUPABASE_RESOLVE_TIMEOUT_SECONDS = 60
 
-# Crash-recovery used to spin up one unmanaged raw thread per stuck job with
-# no cap at all — a deploy that catches a large batch of orgs mid-upload
-# could fire off dozens of concurrent transcribe+analyse pipelines (each
-# opening its own DB session, each hammering Sarvam/Gemini) right as the app
-# is cold-starting, which could itself trigger the DB-pool exhaustion the
-# session-lifetime fix above targets. Bounded, persistent (not a `with`
-# block — recover_stuck_jobs must return immediately, not block startup
-# waiting for every recovered job to finish) executor instead.
-_RECOVERY_MAX_CONCURRENT = 3
-_recovery_executor = ThreadPoolExecutor(
-    max_workers=_RECOVERY_MAX_CONCURRENT, thread_name_prefix="pipeline-recovery"
-)
+# Crash-recovery used to run stuck jobs on an in-process ThreadPoolExecutor
+# capped at 3, so a deploy that caught a batch of uploads mid-flight could not
+# fan out dozens of transcribe+analyse pipelines at cold start. Since Phase 1
+# recovery only ENQUEUES (see recover_stuck_jobs); how many run at once is the
+# worker's concurrency: `celery worker --concurrency=N` with a broker, or the
+# bounded eager pool in app.workers.dispatch without one. The name is kept
+# because it is still "how many recovered pipelines may run at once" in the
+# mode where this process runs them itself.
+_RECOVERY_MAX_CONCURRENT = EAGER_CONCURRENCY
+
+# Broker mode only: a job row still queued/running at web-process startup may
+# be executing on a perfectly healthy worker right now (the web tier restarted,
+# the worker did not) — re-enqueueing it would run the paid pipeline twice.
+# Only rows untouched for longer than the task hard time limit (30 min, see
+# app.workers.celery_app) can no longer be executing anywhere; those are
+# recovered. Eager mode has no separate worker, so everything stuck is dead
+# and is recovered immediately, as before.
+_RECOVERY_STALE_AFTER_SECONDS = 2 * 1800
 
 
 # Magic-byte signatures for the formats we can reliably sniff. Extensions not
@@ -170,20 +185,25 @@ def _pending_follow_up_note(db: Session, org_id: Optional[str], lead_row) -> Opt
     return row.note if row and row.note else None
 
 
-# Contacts whose brief is being generated right now, as (org_id, contact_key).
-# The Pre-Call screen re-fetches lead detail on every open/pull-to-refresh, and a
-# generation takes ~60-90s — without this guard each of those fetches would start
-# its own duplicate (paid) LLM job for the same contact. Best-effort/in-process:
-# it dedupes the realistic case (one telecaller reopening a screen), not a
-# multi-worker race, which the cache check below still collapses harmlessly.
-_brief_jobs_lock = threading.Lock()
-_brief_jobs_inflight: set = set()
-# Contacts whose last generation FAILED, mapped to the monotonic time after which
-# it may be retried. A brief that fails usually fails for a standing reason (LLM
-# credits gone, provider outage) and the Pre-Call screen is opened repeatedly —
-# without a cooldown, every open starts another doomed 60-90s job.
-_brief_jobs_cooldown: Dict[Any, float] = {}
+# Per-contact brief locks (app.workers.locks: Redis SET NX when configured,
+# in-process otherwise). The Pre-Call screen re-fetches lead detail on every
+# open/pull-to-refresh, and a generation takes ~60-90s — without the in-flight
+# guard each of those fetches would start its own duplicate (paid) LLM job for
+# the same contact. Before Phase 1 this was a module-global set: correct for
+# one process, and silently a duplicate-job generator for two.
+#   inflight  held while a generation runs. The TTL is only the dead-holder
+#             safety net (a worker killed mid-job never releases) — far above
+#             a normal run so it never expires under a live one.
+#   cooldown  set after a FAILED generation. A brief that fails usually fails
+#             for a standing reason (LLM credits gone, provider outage) and
+#             the screen is opened repeatedly — without a cooldown every open
+#             starts another doomed 60-90s job. The TTL is the cooldown.
+_BRIEF_INFLIGHT_TTL_SECONDS = 900.0
 _BRIEF_FAILURE_COOLDOWN_SECONDS = 600.0
+
+
+def _brief_lock_key(kind: str, org_id: Optional[str], contact_key: str) -> str:
+    return f"brief:{kind}:{org_id or '-'}:{contact_key}"
 
 
 def _cached_precall_brief(bubble_row) -> Dict[str, Any]:
@@ -218,31 +238,25 @@ def _schedule_precall_brief(
     intent_bucket: Optional[str],
     force: bool = False,
 ) -> bool:
-    """Generate the brief on a daemon thread; True if this call started a job.
+    """Enqueue the brief task (app.workers.tasks.build_precall_brief); True if
+    this call started a job.
 
-    Generation is a single sarvam-105b reasoning call that runs ~60-90s. The
-    mobile client times requests out at 20s, so this must NEVER happen inline in
-    lead detail — the screen would fail to load instead of just missing its
-    script. Same shape as the upload orchestrator: own DB session, own thread.
+    Generation is a single reasoning call that runs ~60-90s. The mobile client
+    times requests out at 20s, so this must NEVER happen inline in lead detail
+    — the screen would fail to load instead of just missing its script. With a
+    broker the task runs on a worker; without one, on a detached thread (see
+    app.workers.dispatch).
     """
-    import time as _time
-
-    job_key = (org_id, contact_key)
-    with _brief_jobs_lock:
-        if job_key in _brief_jobs_inflight:
-            return False
-        if force:
-            # Explicit user-triggered rebuild — clear any failure cooldown.
-            _brief_jobs_cooldown.pop(job_key, None)
-        retry_after = _brief_jobs_cooldown.get(job_key)
-        if retry_after and _time.monotonic() < retry_after:
-            return False
-        _brief_jobs_inflight.add(job_key)
-    threading.Thread(
-        target=_precall_brief_job,
-        args=(org_id, contact_key, display_name, intent_bucket),
-        daemon=True,
-    ).start()
+    lock = _locks.get_lock()
+    cooldown_key = _brief_lock_key("cooldown", org_id, contact_key)
+    if force:
+        # Explicit user-triggered rebuild — clear any failure cooldown.
+        lock.release(cooldown_key)
+    elif lock.is_held(cooldown_key):
+        return False
+    if not lock.acquire(_brief_lock_key("inflight", org_id, contact_key), _BRIEF_INFLIGHT_TTL_SECONDS):
+        return False  # a generation for this contact is already running
+    enqueue(build_precall_brief, org_id, contact_key, display_name, intent_bucket)
     return True
 
 
@@ -251,7 +265,13 @@ def _precall_brief_job(
     contact_key: str,
     display_name: str,
     intent_bucket: Optional[str],
-) -> None:
+) -> bool:
+    """Body of the build_precall_brief task; True on success.
+
+    Owns its DB session, and releases the in-flight lock taken by
+    `_schedule_precall_brief` — setting the failure cooldown instead when the
+    generation did not produce a brief.
+    """
     from app.database import SessionLocal
     from app.models import Lead, MemoryBubble
 
@@ -264,7 +284,7 @@ def _precall_brief_job(
             .first()
         )
         if _precall_brief_is_fresh(bubble_row):
-            return  # another worker/thread already produced it
+            return True  # another worker already produced it
         lead_row = (
             db.query(Lead)
             .filter(Lead.contact_key == contact_key, Lead.org_id == org_id)
@@ -273,21 +293,20 @@ def _precall_brief_job(
         result = _build_precall_brief(db, org_id, contact_key, bubble_row, lead_row,
                                       display_name, intent_bucket)
         failed = result.get("status") != "ready"
-    except Exception as e:  # a failed brief must never take down the thread pool
+    except Exception as e:  # recorded on the job row by the task; must not escape as a retry storm
         logger.error(f"Pre-call brief job failed for {contact_key}: {e}", exc_info=True)
         db.rollback()
         failed = True
     finally:
         db.close()
-        import time as _time
-        with _brief_jobs_lock:
-            _brief_jobs_inflight.discard((org_id, contact_key))
-            if failed:
-                _brief_jobs_cooldown[(org_id, contact_key)] = (
-                    _time.monotonic() + _BRIEF_FAILURE_COOLDOWN_SECONDS
-                )
-            else:
-                _brief_jobs_cooldown.pop((org_id, contact_key), None)
+        lock = _locks.get_lock()
+        lock.release(_brief_lock_key("inflight", org_id, contact_key))
+        cooldown_key = _brief_lock_key("cooldown", org_id, contact_key)
+        if failed:
+            lock.acquire(cooldown_key, _BRIEF_FAILURE_COOLDOWN_SECONDS)
+        else:
+            lock.release(cooldown_key)
+    return not failed
 
 
 def _get_or_build_precall_brief(
@@ -2859,8 +2878,10 @@ def _build_and_store_memory(contact_key: str, db: Session, org_id: Optional[str]
     return bubble
 
 
-def _rebuild_memory_async(call_id: str, org_id: Optional[str]) -> None:
-    """Rebuild the contact's memory bubble on its own thread + DB session.
+def _rebuild_memory_async(call_id: str, org_id: Optional[str]) -> bool:
+    """Body of the rebuild_memory task: rebuild the contact's memory bubble on
+    its own DB session. True when the bubble is up to date (built, or nothing
+    to build), False when the build failed.
 
     Runs after the orchestrator has already marked the call "done" — the
     request session it used is closed by then, so this opens a fresh one.
@@ -2868,18 +2889,37 @@ def _rebuild_memory_async(call_id: str, org_id: Optional[str]) -> None:
     from app.database import SessionLocal
     from app.utils.memory_bubble import contact_key_from_call_id
 
+    contact_key = contact_key_from_call_id(call_id)
     mem_db = SessionLocal()
     try:
-        _build_and_store_memory(contact_key_from_call_id(call_id), mem_db, org_id)
+        # _build_and_store_memory returns None both for "no analysed calls to
+        # summarise" (nothing to do — not a failure worth retrying) and for
+        # "the LLM build failed" (is). Tell them apart up front.
+        if not _gather_contact_calls(contact_key, mem_db, org_id):
+            logger.info(f"Upload {call_id}: memory rebuild skipped — no analysed calls for {contact_key}")
+            return True
+        bubble = _build_and_store_memory(contact_key, mem_db, org_id)
+        if bubble is None:
+            logger.warning(f"Upload {call_id}: memory rebuild produced no bubble for {contact_key}")
+            return False
+        return True
     except Exception as e:
-        logger.warning(f"Upload {call_id}: memory rebuild skipped: {e}")
+        logger.warning(f"Upload {call_id}: memory rebuild failed: {e}", exc_info=True)
+        mem_db.rollback()
+        return False
     finally:
         mem_db.close()
 
 
 def _set_job(call_id: str, *, stage: str, status: str,
-             error: Optional[str] = None, audio_path: Optional[str] = None, inc_attempt: bool = False):
+             error: Optional[str] = None, audio_path: Optional[str] = None, inc_attempt: bool = False,
+             org_id: Optional[str] = None, clear_error: bool = False):
     """Upsert the durable ProcessingJob row — crash-safe pipeline state (see startup recovery).
+
+    `call_id` is the row key: a real call_id for the recording pipeline, or a
+    prefixed synthetic key for the memory/brief tasks (see app.workers.tasks).
+    `clear_error` wipes a previous attempt's error on success (`error=None`
+    means "leave as is", which is what every existing caller relies on).
 
     Opens and closes its own short-lived session rather than taking a caller's
     `db` — callers used to have to keep one session open for their entire
@@ -2901,7 +2941,11 @@ def _set_job(call_id: str, *, stage: str, status: str,
         job.stage, job.status = stage, status
         if audio_path:
             job.audio_path = audio_path
-        if error is not None:
+        if org_id and not job.org_id:
+            job.org_id = org_id
+        if clear_error:
+            job.error = None
+        elif error is not None:
             job.error = error
         if inc_attempt:
             job.attempts = (job.attempts or 0) + 1
@@ -2915,9 +2959,9 @@ def _set_job(call_id: str, *, stage: str, status: str,
 
 def _process_uploaded_recording(call_id: str, audio_path: str):
     """
-    Background orchestrator (runs after the upload response is sent):
+    Body of the process_recording task (app.workers.tasks):
       Transcribe -> save transcript -> run lead analysis -> mark done.
-    Memory-bubble rebuild is dispatched onto its own thread (see
+    Memory-bubble rebuild is enqueued as its own task (see
     `_rebuild_memory_async`) rather than run inline — it's bookkeeping for
     future calls with this contact, not something this call's own
     transcript/analysis (what the mobile app is polling for) waits on.
@@ -3141,13 +3185,12 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
         # completion (LeadAnalysis.status), not a "memory"/"done" job stage, as
         # terminal, so the transcript/analysis are usable immediately. The memory
         # bubble rebuild below is bookkeeping for *future* calls with this contact,
-        # not something this call's own analysis waits on — run it off-thread so it
-        # doesn't hold a worker (and this call's perceived latency) for the extra
-        # 60-90s an LLM-based rebuild can take.
+        # not something this call's own analysis waits on — enqueue it as its own
+        # task (own queue, own job row) so it doesn't hold this worker slot (and
+        # this call's perceived latency) for the extra 60-90s an LLM-based
+        # rebuild can take.
         _set_job(call_id, stage="done", status="done", error=None)
-        threading.Thread(
-            target=_rebuild_memory_async, args=(call_id, org_id), daemon=True
-        ).start()
+        enqueue(rebuild_memory, call_id, org_id)
 
     except Exception as e:
         logger.error(f"Upload orchestrator failed for {call_id}: {e}", exc_info=True)
@@ -3156,23 +3199,43 @@ def _process_uploaded_recording(call_id: str, audio_path: str):
 
 def recover_stuck_jobs() -> int:
     """
-    Startup crash-recovery: re-dispatch any pipeline job left in queued/running by a
-    crash/restart/deploy (under its retry cap). This is what makes the local pipeline
-    durable without losing calls. On AWS, a worker consumes this same table instead.
+    Startup crash-recovery: re-ENQUEUE any pipeline job left in queued/running by a
+    crash/restart/deploy (under its retry cap). Returns how many were enqueued.
 
-    Recovery dispatches onto the bounded `_recovery_executor` (see module
-    constants above) — if ANOTHER restart/reload happens while a job is still
-    mid-flight (e.g. `uvicorn --reload` picking up a file edit during active
-    local development), the worker thread is killed outright with no chance
-    to run its own except/finally cleanup, leaving the row frozen at
-    stage=transcribe/status=running forever. Once `attempts` hits
-    `max_attempts` this function stops retrying it (by design, to cap retries) but
-    previously never gave it a terminal status either — it just sat at "running"
-    indefinitely, looking like a permanent hang to anyone polling /processing-status.
-    The block below closes that gap by explicitly failing exhausted jobs first.
+    Nothing runs inline here any more — each job goes back through
+    `enqueue()` (a Celery worker with a broker, the bounded eager pool
+    without one), so this returns immediately and how many recovered
+    pipelines run at once is the worker's concurrency. Rows are routed by
+    key prefix (see app.workers.tasks): a recording pipeline is re-run through
+    process_recording (idempotent — completed work is never redone); a memory
+    rebuild through rebuild_memory; a brief is lazy/on-demand, so a row
+    interrupted mid-generation is marked failed and left for the next
+    lead-detail open to re-schedule.
+
+    In broker mode only rows stale for longer than the task hard time limit
+    are touched (see _RECOVERY_STALE_AFTER_SECONDS): a fresher "running" row
+    may be executing on a worker that did not restart.
+
+    If a restart/reload kills a job mid-flight (e.g. `uvicorn --reload` picking
+    up a file edit during active local development) with no chance to run its
+    own except/finally cleanup, the row is left frozen at
+    stage=transcribe/status=running. Once `attempts` hits `max_attempts` this
+    function stops retrying it (by design, to cap retries) but previously never
+    gave it a terminal status either — it just sat at "running" indefinitely,
+    looking like a permanent hang. The block below closes that gap by
+    explicitly failing exhausted jobs first.
     """
+    from datetime import timezone
     from app.database import SessionLocal
     from app.models import ProcessingJob
+
+    def _is_stale(updated_at: Optional[datetime]) -> bool:
+        if is_eager() or updated_at is None:
+            return True
+        if updated_at.tzinfo is None:  # SQLite hands back naive UTC
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - updated_at
+        return age.total_seconds() > _RECOVERY_STALE_AFTER_SECONDS
 
     db = SessionLocal()
     try:
@@ -3194,18 +3257,31 @@ def recover_stuck_jobs() -> int:
             ProcessingJob.status.in_(["queued", "running", "failed"]),
             ProcessingJob.attempts < ProcessingJob.max_attempts,
         ).all()
-        jobs = [(j.call_id, j.audio_path) for j in stuck if j.audio_path]
+        # A "failed" row is by definition not executing anywhere; only
+        # queued/running rows need the staleness check in broker mode.
+        jobs = [
+            (j.call_id, j.audio_path, j.org_id)
+            for j in stuck
+            if j.status == "failed" or _is_stale(j.updated_at)
+        ]
     finally:
         db.close()
 
-    for call_id, audio_path in jobs:
-        logger.info(f"Recovering stuck pipeline job: {call_id}")
-        # Submitting to the bounded _recovery_executor (rather than a raw
-        # `threading.Thread` per job) caps how many of these run at once —
-        # see _RECOVERY_MAX_CONCURRENT — without blocking this function's
-        # own return while jobs are still queued/running.
-        _recovery_executor.submit(_process_uploaded_recording, call_id, audio_path)
-    return len(jobs)
+    enqueued = 0
+    for key, audio_path, org_id in jobs:
+        if key.startswith(MEMORY_JOB_PREFIX):
+            call_id = key[len(MEMORY_JOB_PREFIX):]
+            logger.info(f"Recovering stuck memory rebuild: {call_id}")
+            enqueue(rebuild_memory, call_id, org_id)
+            enqueued += 1
+        elif key.startswith(BRIEF_JOB_PREFIX):
+            logger.info(f"Brief job {key} interrupted — marking failed; re-scheduled on next lead open")
+            _set_job(key, stage="brief", status="failed", error="interrupted by restart")
+        elif audio_path:
+            logger.info(f"Recovering stuck pipeline job: {key}")
+            enqueue(process_recording, key, audio_path)
+            enqueued += 1
+    return enqueued
 
 
 def _parse_call_date(raw: Optional[str]) -> Optional[datetime]:
@@ -3462,6 +3538,12 @@ async def upload_recording(
     # (file_bytes was already read above, into the hash — write that same
     # buffer here rather than re-reading the UploadFile stream, which would
     # come back empty the second time.)
+    # The temp file exists only to hand the bytes to the storage manager; it
+    # is unlinked in the `finally` below. It used to be left behind on every
+    # upload (audit finding #10) because the Supabase branch pointed the
+    # pipeline at it. The pipeline is now given the DURABLE reference in
+    # every mode — a Celery worker is a different process (on Render, a
+    # different container) and cannot see this file at all.
     suffix = os.path.splitext(file.filename or "")[1] or ".mp3"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
@@ -3521,20 +3603,18 @@ async def upload_recording(
                 "message": "Duplicate of a recently-uploaded recording — already being processed.",
             }
 
-        # Resolve the path for transcription. For Supabase, the just-uploaded temp file
-        # (tmp.name) is already local — use it directly for THIS run instead of round-tripping
-        # a fresh download. But the job row must persist the durable `supabase://` reference
-        # (not the temp path) so crash recovery can re-resolve a fresh local copy later, since
-        # tmp.name isn't guaranteed to survive a process restart. See _process_uploaded_recording,
-        # which re-resolves a `supabase://` audio_path back to a local file on every invocation.
+        # The audio reference the pipeline (and crash recovery) works from.
+        # Supabase: the durable `supabase://` URL — _process_uploaded_recording
+        # downloads a fresh local copy on every invocation and cleans it up.
+        # Local storage: the on-disk copy the storage manager just wrote.
+        # (STORAGE_MODE=local therefore only works with an in-process worker or
+        # a volume shared with the worker container.)
         if settings.storage_mode == "supabase":
-            stored_path = tmp.name
-            recovery_path = audio_url
+            pipeline_path = audio_url
         else:
-            stored_path = manager.get_audio_file_path(call_id) or tmp.name
-            recovery_path = stored_path
-        _set_job(call_id, stage="queued", status="queued", audio_path=recovery_path)
-        background_tasks.add_task(_process_uploaded_recording, call_id, stored_path)
+            pipeline_path = manager.get_audio_file_path(call_id) or audio_url
+        _set_job(call_id, stage="queued", status="queued", audio_path=pipeline_path, org_id=org_id)
+        enqueue(process_recording, call_id, pipeline_path, background_tasks=background_tasks)
 
         return {
             "call_id": call_id,
@@ -3549,6 +3629,13 @@ async def upload_recording(
     except Exception as e:
         logger.error(f"Upload failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(f"Upload {call_id}: could not remove temp upload file {tmp.name}: {e}")
 
 
 @intel_router.get("/telecaller/score", status_code=status.HTTP_200_OK)

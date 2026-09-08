@@ -48,5 +48,14 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 #
 # NOTE: assumes a single instance (Render numInstances=1). If this service is
 # ever scaled out, move the migration to a release/pre-deploy step so two
-# containers cannot race each other applying the same revision.
+# containers cannot race each other applying the same revision. render.yaml
+# already does exactly that (preDeployCommand) and overrides this CMD; the
+# migrate-then-serve CMD stays for hosts without a pre-deploy hook (Coolify).
+#
+# WORKER: the same image runs the Celery worker (app/workers) with the command
+# overridden — render.yaml's `leadpilot-worker` service, or on any other host:
+#   celery -A app.workers.celery_app worker -Q default,stt,llm,translate,memory --concurrency=4 -l info
+# It needs REDIS_URL and the same DATABASE_URL/provider/storage env as the web
+# service, and no PORT. Without REDIS_URL the web service runs tasks itself
+# (eager mode, dev only).
 CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

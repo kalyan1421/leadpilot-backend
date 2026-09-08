@@ -184,19 +184,24 @@ class _Bubble:
 
 @pytest.fixture(autouse=True)
 def _clear_job_state():
-    calls._brief_jobs_inflight.clear()
-    calls._brief_jobs_cooldown.clear()
+    """Fresh in-process brief locks for every test (the in-flight guard and the
+    failure cooldown live in app.workers.locks since Phase 1)."""
+    from app.workers import locks
+
+    locks.use(locks.LocalLock())
     yield
-    calls._brief_jobs_inflight.clear()
-    calls._brief_jobs_cooldown.clear()
+    locks.use(None)
+
+
+def _set_cooldown(org_id, contact_key):
+    calls._locks.get_lock().acquire(calls._brief_lock_key("cooldown", org_id, contact_key), 10 ** 6)
 
 
 def _capture_scheduling(monkeypatch):
-    """Replace the daemon-thread dispatch with a recorder — the scheduling
-    decision is what's under test, not the thread itself."""
+    """Replace the task dispatch with a recorder — the scheduling decision is
+    what's under test, not the worker itself."""
     started = []
-    monkeypatch.setattr(calls.threading, "Thread",
-                        lambda target, args, daemon: type("T", (), {"start": lambda self: started.append(args)})())
+    monkeypatch.setattr(calls, "enqueue", lambda task, *args, **kwargs: started.append(args))
     return started
 
 
@@ -242,7 +247,7 @@ def test_missing_brief_returns_none_and_schedules_one_job(monkeypatch):
 
 def test_failed_generation_is_not_retried_on_every_screen_open(monkeypatch):
     started = _capture_scheduling(monkeypatch)
-    calls._brief_jobs_cooldown[("org-1", "9063290012")] = float("inf")
+    _set_cooldown("org-1", "9063290012")
 
     result = calls._get_or_build_precall_brief(
         None, "org-1", "9063290012", None, None, "kalyan", None)
@@ -253,7 +258,7 @@ def test_failed_generation_is_not_retried_on_every_screen_open(monkeypatch):
 
 def test_explicit_rebuild_overrides_the_failure_cooldown(monkeypatch):
     started = _capture_scheduling(monkeypatch)
-    calls._brief_jobs_cooldown[("org-1", "9063290012")] = float("inf")
+    _set_cooldown("org-1", "9063290012")
 
     calls._get_or_build_precall_brief(
         None, "org-1", "9063290012", None, None, "kalyan", None, force=True)

@@ -118,8 +118,35 @@ Swapping the reasoning model is a config change — see [BACKEND_INTEGRATION.md]
   A dimension needs both before anyone is coached on it. Every dimension is `beta` until
   `gold_set_eval.py` promotes it (see `config/score_dimensions.json`).
 - **Cost:** [COST_ANALYSIS.md](COST_ANALYSIS.md) — STT dominates (~₹45/hr of audio); LLM is a rounding error.
-- **AWS:** swap the in-process recovery for an SQS/Celery worker on `processing_jobs`; `STORAGE_MODE=s3`;
-  paid Sarvam tier; managed Postgres. The code is built to port without changes.
+- **Scaling out:** `render.yaml` declares web + worker + Redis; see "Workers" below. `STORAGE_MODE=s3`
+  and a managed Postgres are configuration, not code changes.
+
+## Workers
+
+The paid, slow work — transcribe + analyse a recording, rebuild a contact's memory bubble, generate a
+pre-call brief — runs as **Celery tasks** (`app/workers/`) on a **Redis** broker. The web process only
+enqueues; `processing_jobs` remains the user-visible status the mobile app polls. Queues are per
+provider (`stt`, `llm`, `memory`, `translate`, `default`) so a Sarvam outage does not block Gemini work.
+
+**Locally, with Redis** (the production shape):
+
+```bash
+export REDIS_URL=redis://localhost:6379/0        # also backs the rate limiter and the brief locks
+uvicorn app.main:app --reload                     # web
+celery -A app.workers.celery_app worker -Q default,stt,llm,translate,memory -l info   # worker
+```
+
+**Without `REDIS_URL`** the app runs Celery in *eager* mode: tasks execute inside the web process
+(after the response, so `POST /upload` still returns 202 and the app polls as usual; briefs and
+recovery on a small bounded thread pool). This is for development and the test suite only — work
+dies with the process and there is no cross-process lock. `STORAGE_MODE=local` also only works in
+eager mode or with a volume shared with the worker container.
+
+Tasks are idempotent and acked late (`task_acks_late`, `task_reject_on_worker_lost`), so a worker
+that dies mid-job hands it back to the broker rather than losing it; startup `recover_stuck_jobs()`
+re-enqueues rows that are explicitly failed or stale for longer than the task time limit. On Render,
+`render.yaml` provisions the worker and a Key Value instance and moves `alembic upgrade head` to the
+pre-deploy step.
 
 ## License
 

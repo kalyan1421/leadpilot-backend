@@ -126,3 +126,54 @@ def client(db_session):
     app.dependency_overrides[get_db] = _override_get_db
     yield TestClient(app)
     app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 workers (app/workers): tests run in Celery EAGER mode, hermetically.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="session", autouse=True)
+def _force_eager_workers():
+    """The suite never talks to a broker. app.workers.celery_app already picks
+    eager mode when REDIS_URL/CELERY_BROKER_URL are unset; force it here so a
+    developer with REDIS_URL exported in their shell does not have the whole
+    suite quietly enqueue onto their local Redis."""
+    from app.workers.celery_app import celery_app
+
+    previous = (celery_app.conf.task_always_eager, celery_app.conf.task_eager_propagates)
+    celery_app.conf.task_always_eager = True
+    celery_app.conf.task_eager_propagates = False
+    yield
+    celery_app.conf.task_always_eager, celery_app.conf.task_eager_propagates = previous
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_background_work(request, monkeypatch):
+    """No background task may outlive the test that started it.
+
+    In eager mode, work enqueued outside a request (the memory rebuild a
+    pipeline run enqueues, a pre-call brief, startup recovery) runs on a
+    detached thread (app.workers.dispatch). A thread still running after
+    `db_session` tears down would call `SessionLocal()` with the monkeypatch
+    already undone — i.e. write a processing_jobs row into the REAL
+    configured database. So this fixture:
+      - orders itself AFTER `db_session` when the test uses one, so its
+        teardown (the drain) runs BEFORE the DB is dropped;
+      - zeroes the memory/brief retry back-off, so a background LLM stub
+        that fails (every live provider call is blocked above) finishes in
+        milliseconds instead of sleeping 2s+4s per attempt;
+      - installs a fresh in-process lock store per test.
+    """
+    import app.utils.memory_bubble as memory_bubble
+    import app.utils.precall_brief as precall_brief
+    from app.workers import dispatch, locks
+
+    if "db_session" in request.fixturenames:
+        request.getfixturevalue("db_session")
+    locks.use(locks.LocalLock())
+    monkeypatch.setattr(memory_bubble, "_RETRY_BASE", 0.0)
+    monkeypatch.setattr(precall_brief, "_RETRY_BASE", 0.0)
+    yield
+    drained = dispatch.drain_eager(timeout=15.0)
+    locks.use(None)
+    assert drained, "detached eager task still running at teardown — it would escape the test DB"
