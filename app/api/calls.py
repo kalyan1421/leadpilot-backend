@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import tempfile
+from io import BytesIO
 import threading
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
@@ -15,13 +16,25 @@ from enum import Enum
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, UploadFile, File, Form, BackgroundTasks
+from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import INCLUDE_ARCHIVED_LEADS, get_db
 from app.ratelimit import limiter
 from app.models import AudioCall
 from app.schemas import AudioCallResponse, AudioCallUpdate, LeadAnalysisUpdate
-from app.utils.s3 import s3_manager
+from app.storage import (
+    AudioNotFound,
+    Resolved,
+    StorageBackendRemoved,
+    StorageError,
+    StorageNotConfigured,
+    UnsupportedScheme,
+    content_type_for,
+    detect_audio_format,
+    get_storage,
+    resolve as resolve_audio,
+)
 from app.utils.push_notifications import send_push_to_user
 from app.utils.lead_ids import lead_display_id
 from app.config import settings
@@ -433,16 +446,92 @@ async def get_call(
     return call
 
 
+def _ingest_external_audio(url: str, call_id: str) -> str:
+    """Rows from before object storage hold a plain http(s) URL: fetch it once
+    into the configured backend and return the new storage URL."""
+    import requests
+
+    try:
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        raise StorageError(f"could not fetch external audio {url}: {exc}") from exc
+    data = response.content
+    ext = detect_audio_format(data[:16])
+    return get_storage().put(call_id, data, ext=ext, content_type=content_type_for(ext))
+
+
+def _resolve_call_audio(call: AudioCall, db: Session) -> Resolved:
+    """The stored object behind ``call.audio_file_url``, dispatched on the
+    URL's own scheme — never on ``settings.storage_mode``. A row can carry a
+    local:// URL on a server running in supabase mode (recorded by someone
+    running the backend locally against the shared DB) and must still be
+    attempted rather than 404'd on config."""
+    url = call.audio_file_url
+    try:
+        return resolve_audio(url)
+    except StorageBackendRemoved:
+        raise
+    except UnsupportedScheme:
+        if not url.startswith(("http://", "https://")):
+            raise
+    call.audio_file_url = _ingest_external_audio(url, call.call_id)
+    db.commit()
+    return resolve_audio(call.audio_file_url)
+
+
+def _signed_audio_url(call: AudioCall) -> Optional[str]:
+    """Short-lived direct URL for the call's audio (Supabase only), else None —
+    clients fall back to GET /{call_id}/audio when it is null."""
+    if not call.audio_file_url:
+        return None
+    try:
+        return resolve_audio(call.audio_file_url).signed_url()
+    except StorageError:
+        return None
+
+
+def _audio_missing_detail(call_id: str, audio: Resolved) -> str:
+    if audio.storage.scheme == "local":
+        return (
+            f"Audio file not found for call {call_id}. This recording was stored on a "
+            "machine that ran the backend locally and was never uploaded to shared "
+            "storage — it isn't reachable from this server."
+        )
+    return f"Audio file not found for call {call_id}"
+
+
+def _stream_length(stream) -> Optional[int]:
+    if isinstance(stream, BytesIO):
+        return len(stream.getbuffer())
+    try:
+        return os.fstat(stream.fileno()).st_size
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _iter_stream(stream, chunk_size: int = 64 * 1024):
+    with stream:
+        chunk = stream.read(chunk_size)
+        while chunk:
+            yield chunk
+            chunk = stream.read(chunk_size)
+
+
 @router.get("/{call_id}/audio")
 async def download_audio(
     call_id: str,
+    redirect: bool = False,
     db: Session = Depends(get_db),
     current_user=Depends(_get_current_user),
 ):
     """
-    Download audio file for a specific call.
+    Serve the audio for a call.
 
-    Supports local, Supabase, and S3 storage modes.
+    By default the bytes stream through the API (what the Flutter and web
+    players expect today). With ``?redirect=1`` and a backend that can sign
+    (Supabase), respond 302 to a short-lived signed URL instead so the bytes
+    never touch an API worker; local storage cannot sign, so it streams.
 
     Org-scoped (see get_inbox pattern) — previously had no auth or org_id
     filter, letting any caller download another org's call recording by
@@ -460,182 +549,62 @@ async def download_audio(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Call with ID {call_id} not found"
         )
-    
+
     if not call.audio_file_url:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No audio file URL available for this call"
         )
-    
-    # Dispatch on the audio URL's own scheme, not the server's configured
-    # storage_mode. A row can carry a local:// URL even when this server runs
-    # in supabase mode (e.g. it was created by someone running the backend
-    # locally against the shared prod DB) — gating purely on storage_mode
-    # meant those rows 404'd immediately without ever attempting to serve
-    # them, showing "Failed to load call audio" for a recording that may
-    # still be reachable.
-    if call.audio_file_url.startswith("local://") or os.path.exists(call.audio_file_url):
-        try:
-            from app.utils.local_storage import local_storage_manager
 
-            if call.audio_file_url.startswith("local://"):
-                storage_key = local_storage_manager.extract_s3_key_from_url(call.audio_file_url)
-                audio_file = local_storage_manager.download_audio_file(storage_key)
-                if audio_file:
-                    file_extension = call.audio_file_url.split('.')[-1] if '.' in call.audio_file_url else 'mp3'
-                    content_type = local_storage_manager._get_content_type(file_extension)
-                    return Response(
-                        content=audio_file.read(),
-                        media_type=content_type,
-                        headers={
-                            "Content-Disposition": f"attachment; filename={call_id}.{file_extension}",
-                            "Cache-Control": "public, max-age=3600"
-                        }
-                    )
-
-            # Direct file path (legacy rows predating the local:// scheme)
-            elif os.path.exists(call.audio_file_url):
-                with open(call.audio_file_url, 'rb') as f:
-                    audio_data = f.read()
-
-                file_extension = call.audio_file_url.split('.')[-1] if '.' in call.audio_file_url else 'mp3'
-                if file_extension == 'mpeg':
-                    file_extension = 'mp3'
-                content_type = local_storage_manager._get_content_type(file_extension)
-
-                return Response(
-                    content=audio_data,
-                    media_type=content_type,
-                    headers={
-                        "Content-Disposition": f"attachment; filename={call_id}.{file_extension}",
-                        "Cache-Control": "public, max-age=3600"
-                    }
-                )
-
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=(
-                    f"Audio file not found for call {call_id}. This recording was stored on a "
-                    "machine that ran the backend locally and was never uploaded to shared "
-                    "storage — it isn't reachable from this server."
-                )
-            )
-
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Error serving local audio for call {call_id}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to serve audio file: {str(e)}"
-            )
-
-    # Supabase Storage
-    if call.audio_file_url.startswith("supabase://"):
-        try:
-            from app.utils.supabase_storage import SupabaseStorageManager
-
-            if isinstance(s3_manager, SupabaseStorageManager):
-                supabase_manager = s3_manager
-            else:
-                # Server isn't configured for supabase mode (e.g. local dev)
-                # but this row still points at Supabase Storage — construct
-                # a manager on demand rather than 404ing without trying.
-                supabase_manager = SupabaseStorageManager()
-
-            storage_key = supabase_manager.extract_s3_key_from_url(call.audio_file_url)
-            audio_file = supabase_manager.download_audio_file(storage_key)
-            if audio_file:
-                file_extension = call.audio_file_url.split('.')[-1] if '.' in call.audio_file_url else 'mp3'
-                content_type = supabase_manager._get_content_type(file_extension)
-                return Response(
-                    content=audio_file.read(),
-                    media_type=content_type,
-                    headers={
-                        "Content-Disposition": f"attachment; filename={call_id}.{file_extension}",
-                        "Cache-Control": "public, max-age=3600"
-                    }
-                )
-
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Audio file not found for call {call_id}"
-            )
-
-        except HTTPException:
-            raise
-        except ValueError as e:
-            # SupabaseStorageManager() raises this when SUPABASE_URL /
-            # SUPABASE_SERVICE_ROLE_KEY aren't configured on this server.
-            logger.error(f"Cannot serve Supabase-stored audio for call {call_id}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Audio is stored in Supabase Storage but this server isn't configured to reach it: {e}"
-            )
-        except Exception as e:
-            logger.error(f"Error serving Supabase-stored audio for call {call_id}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to serve audio file: {str(e)}"
-            )
-
-    # S3 storage mode (original logic)
-    # Check if the URL is already an S3 URL
-    if call.audio_file_url.startswith(f"https://{s3_manager.bucket_name}.s3.amazonaws.com/"):
-        s3_key = s3_manager.extract_s3_key_from_url(call.audio_file_url)
-        if s3_key and s3_manager.file_exists(s3_key):
-            audio_file = s3_manager.download_audio_file(s3_key)
-            if audio_file:
-                if '.' in s3_key:
-                    file_extension = s3_key.split('.')[-1]
-                    content_type = s3_manager._get_content_type(file_extension)
-                else:
-                    file_extension = 'mp3'
-                    content_type = 'audio/mpeg'
-                
-                audio_data = audio_file.read()
-                return Response(
-                    content=audio_data,
-                    media_type=content_type,
-                    headers={
-                        "Content-Disposition": f"attachment; filename={call_id}.{file_extension}",
-                        "Cache-Control": "public, max-age=3600"
-                    }
-                )
-    
-    # Fallback: download from external URL
     try:
-        s3_url = s3_manager.download_and_upload_audio(call.audio_file_url, call_id)
-        if s3_url:
-            call.audio_file_url = s3_url
-            db.commit()
-            
-            s3_key = s3_manager.extract_s3_key_from_url(s3_url)
-            detected_extension = s3_key.split(".")[-1] if s3_key and "." in s3_key else "mp3"
-            audio_file = s3_manager.download_audio_file(s3_key)
-            
-            if audio_file:
-                content_type = s3_manager._get_content_type(detected_extension)
-                return Response(
-                    content=audio_file.read(),
-                    media_type=content_type,
-                    headers={
-                        "Content-Disposition": f"attachment; filename={call_id}.{detected_extension}",
-                        "Cache-Control": "public, max-age=3600"
-                    }
-                )
-        
+        audio = _resolve_call_audio(call, db)
+    except StorageBackendRemoved as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+    except UnsupportedScheme:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to process audio file"
+            detail=f"Unrecognised audio URL for call {call_id}",
         )
-            
-    except Exception as e:
-        logger.error(f"Error processing audio for call {call_id}: {e}")
+    except StorageError as exc:
+        logger.error(f"Error processing audio for call {call_id}: {exc}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process audio file: {str(e)}"
+            detail=f"Failed to process audio file: {exc}",
         )
+
+    if redirect:
+        signed = audio.signed_url()
+        if signed:
+            return RedirectResponse(signed, status_code=status.HTTP_302_FOUND)
+
+    try:
+        stream = audio.open()
+    except AudioNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=_audio_missing_detail(call_id, audio),
+        )
+    except StorageNotConfigured as exc:
+        logger.error(f"Cannot serve Supabase-stored audio for call {call_id}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Audio is stored in Supabase Storage but this server isn't configured to reach it: {exc}",
+        )
+    except StorageError as exc:
+        logger.error(f"Error serving audio for call {call_id}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to serve audio file: {exc}",
+        )
+
+    headers = {
+        "Content-Disposition": f"attachment; filename={call_id}.{audio.ext}",
+        "Cache-Control": "public, max-age=3600",
+    }
+    length = _stream_length(stream)
+    if length is not None:
+        headers["Content-Length"] = str(length)
+    return StreamingResponse(_iter_stream(stream), media_type=audio.content_type, headers=headers)
 
 
 async def _ensure_semantic_speaker_roles(call: AudioCall, db: Session) -> Dict[str, Any]:
@@ -1109,6 +1078,7 @@ async def get_call_header(
         "telecaller_name": telecaller.name if telecaller else None,
         "timestamp": call.timestamp.isoformat() if call.timestamp else None,
         "duration_label": last_ts,
+        "audio_url": _signed_audio_url(call),
     }
 
 
