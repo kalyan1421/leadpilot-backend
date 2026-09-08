@@ -270,6 +270,10 @@ def test_transient_failures_back_off_with_jitter_and_are_bounded(monkeypatch):
 
     monkeypatch.setattr(sarvam, "sarvam_extract", always_fails)
     monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+    # conftest zeroes the back-off for every test (background stubs must not
+    # sleep); this test is *about* the back-off, so restore real values.
+    monkeypatch.setattr(gateway, "RETRY_BASE_SECONDS", 1.0)
+    monkeypatch.setattr(gateway, "RETRY_JITTER_SECONDS", 0.5)
     with pytest.raises(GatewayError):
         _gen()
     assert len(attempts) == gateway.MAX_RETRIES + 1

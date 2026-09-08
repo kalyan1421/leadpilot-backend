@@ -4,15 +4,15 @@ One row per LLM generation attempt (stage, provider, model, prompt version +
 hash, tokens, latency, cost, raw output) so analyses can be re-scored, costed
 and attributed to a prompt or model change. Written by app.ai.gateway.
 
-Revision ID: cc2v3w4x5y6z
-Revises: bb1u2v3w4x5y
+Revision ID: ff5y6z7a8b9c
+Revises: dd3w4x5y6z7a
 Create Date: 2026-09-08
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = "cc2v3w4x5y6z"
-down_revision = "bb1u2v3w4x5y"
+revision = "ff5y6z7a8b9c"
+down_revision = "dd3w4x5y6z7a"
 branch_labels = None
 depends_on = None
 

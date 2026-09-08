@@ -78,14 +78,14 @@ recovery dispatch) sets its tenant.
   unfiltered keeps legacy child rows with a NULL `org_id` reachable through
   their parent, exactly as the manual filters do today.
 - **Rows with `org_id IS NULL`** are hidden from every tenant, as they are by
-  the manual `==` filters. Migration `cc2v3w4x5y6z` re-stamps
+  the manual `==` filters. Migration `ee4x5y6z7a8b` re-stamps
   `lead_analysis.org_id` and `processing_jobs.org_id` from the parent call so
   no child row is orphaned by this.
 
 ## Contact identity (`audio_calls.lead_id`)
 
 The same phase adds the FK from a call to its lead. `upload_recording` sets
-it; migration `cc2v3w4x5y6z` backfills older rows by deriving the contact key
+it; migration `ee4x5y6z7a8b` backfills older rows by deriving the contact key
 with the same three regexes as `contact_key_from_call_id` (Postgres
 `regexp_replace`, verified identical to the Python function on every
 `call_id` in the local DB plus edge cases) and matching

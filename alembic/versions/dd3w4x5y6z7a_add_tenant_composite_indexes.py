@@ -1,7 +1,7 @@
 """add_tenant_composite_indexes
 
 Revision ID: dd3w4x5y6z7a
-Revises: cc2v3w4x5y6z
+Revises: ee4x5y6z7a8b
 Create Date: 2026-09-08 00:00:00.000000
 
 Composite (org_id, ...) indexes matching the `Index(...)` entries added to
@@ -26,7 +26,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "dd3w4x5y6z7a"
-down_revision = "cc2v3w4x5y6z"
+down_revision = "ee4x5y6z7a8b"
 branch_labels = None
 depends_on = None
 

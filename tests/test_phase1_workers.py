@@ -28,7 +28,6 @@ from unittest.mock import patch
 import pytest
 
 import app.api.calls as calls
-import app.utils.lead_analyzer as lead_analyzer
 import app.utils.sarvam as sarvam
 from app.models import AudioCall, LeadAnalysis, ProcessingJob
 from app.workers import dispatch, locks
@@ -70,7 +69,7 @@ def test_eager_upload_returns_202_and_job_reaches_done(client, db_session, monke
     monkeypatch.setattr(calls.tempfile, "NamedTemporaryFile", _recording_ntf)
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract):
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract):
         res = _upload(client, token, content=b"ID3phase1 eager", phone="+919876511001")
 
     assert res.status_code == 202, res.text

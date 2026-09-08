@@ -1,7 +1,7 @@
 """add_audio_call_lead_id
 
-Revision ID: cc2v3w4x5y6z
-Revises: bb1u2v3w4x5y
+Revision ID: ee4x5y6z7a8b
+Revises: cc2v3w4x5y6z
 Create Date: 2026-09-08 00:00:00.000000
 
 Finishes the contact-identity work that l5e6f7g8h9i0 started and abandoned:
@@ -41,8 +41,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision = "cc2v3w4x5y6z"
-down_revision = "bb1u2v3w4x5y"
+revision = "ee4x5y6z7a8b"
+down_revision = "cc2v3w4x5y6z"
 branch_labels = None
 depends_on = None
 
@@ -113,15 +113,15 @@ def upgrade() -> None:
         op.create_index(INDEX_NAME, "audio_calls", ["lead_id"])
 
     if not is_postgres:
-        log.info("cc2v3w4x5y6z: non-Postgres dialect (%s) — backfills skipped", bind.dialect.name)
+        log.info("ee4x5y6z7a8b: non-Postgres dialect (%s) — backfills skipped", bind.dialect.name)
         return
 
     for table in ("lead_analysis", "processing_jobs"):
         result = op.get_bind().execute(sa.text(BACKFILL_CHILD_ORG_SQL.format(table=table)))
-        log.info("cc2v3w4x5y6z: %s.org_id backfilled on %s rows", table, result.rowcount)
+        log.info("ee4x5y6z7a8b: %s.org_id backfilled on %s rows", table, result.rowcount)
 
     result = op.get_bind().execute(sa.text(BACKFILL_LEAD_ID_SQL))
-    log.info("cc2v3w4x5y6z: audio_calls.lead_id backfilled on %s rows", result.rowcount)
+    log.info("ee4x5y6z7a8b: audio_calls.lead_id backfilled on %s rows", result.rowcount)
 
 
 def downgrade() -> None:

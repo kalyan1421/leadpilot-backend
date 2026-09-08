@@ -177,20 +177,21 @@ def _hermetic_background_work(request, monkeypatch):
     configured database. So this fixture:
       - orders itself AFTER `db_session` when the test uses one, so its
         teardown (the drain) runs BEFORE the DB is dropped;
-      - zeroes the memory/brief retry back-off, so a background LLM stub
+      - zeroes the gateway retry back-off, so a background LLM stub
         that fails (every live provider call is blocked above) finishes in
         milliseconds instead of sleeping 2s+4s per attempt;
       - installs a fresh in-process lock store per test.
     """
-    import app.utils.memory_bubble as memory_bubble
-    import app.utils.precall_brief as precall_brief
+    from app.ai import gateway
     from app.workers import dispatch, locks
 
     if "db_session" in request.fixturenames:
         request.getfixturevalue("db_session")
     locks.use(locks.LocalLock())
-    monkeypatch.setattr(memory_bubble, "_RETRY_BASE", 0.0)
-    monkeypatch.setattr(precall_brief, "_RETRY_BASE", 0.0)
+    # Phase 2 moved the memory/brief retry back-off into the gateway; zero it
+    # there so a failing background LLM stub finishes in milliseconds.
+    monkeypatch.setattr(gateway, "RETRY_BASE_SECONDS", 0.0)
+    monkeypatch.setattr(gateway, "RETRY_JITTER_SECONDS", 0.0)
     yield
     drained = dispatch.drain_eager(timeout=15.0)
     locks.use(None)

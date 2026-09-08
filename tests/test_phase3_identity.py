@@ -20,7 +20,6 @@ from unittest.mock import patch
 import pytest
 import sqlalchemy as sa
 
-import app.utils.lead_analyzer as lead_analyzer
 import app.utils.sarvam as sarvam
 from app.models import AudioCall, Lead, Organization
 from app.utils.local_storage import local_storage_manager
@@ -82,7 +81,7 @@ def test_upload_links_the_new_call_to_its_lead(client, db_session, monkeypatch, 
     # The background pipeline runs inside the request; STT/LLM are stubbed to
     # fail fast — this test is about the row the endpoint writes, not the run.
     with patch.object(sarvam, "transcribe_file", side_effect=RuntimeError("stt stubbed")), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=RuntimeError("llm stubbed")):
+         patch.object(sarvam, "sarvam_extract", side_effect=RuntimeError("llm stubbed")):
         res = client.post(
             "/api/calls/upload",
             headers={"Authorization": f"Bearer {token}"},
@@ -192,11 +191,11 @@ def _revision_graph():
 
 
 def test_phase3_migrations_import_and_chain_onto_the_existing_graph(monkeypatch):
-    lead_id = _load_migration("cc2v3w4x5y6z_add_audio_call_lead_id", monkeypatch)
+    lead_id = _load_migration("ee4x5y6z7a8b_add_audio_call_lead_id", monkeypatch)
     indexes = _load_migration("dd3w4x5y6z7a_add_tenant_composite_indexes", monkeypatch)
     graph = _revision_graph()
 
-    assert lead_id.revision == "cc2v3w4x5y6z"
+    assert lead_id.revision == "ee4x5y6z7a8b"
     assert lead_id.down_revision in graph, "lead_id migration must chain onto a known revision"
     assert indexes.revision == "dd3w4x5y6z7a"
     assert indexes.down_revision == lead_id.revision
@@ -204,7 +203,7 @@ def test_phase3_migrations_import_and_chain_onto_the_existing_graph(monkeypatch)
     assert callable(indexes.upgrade) and callable(indexes.downgrade)
 
     heads = set(graph) - {d for d in graph.values() if d}
-    assert heads == {"dd3w4x5y6z7a"}, f"expected a single head, got {heads}"
+    assert heads == {"ff5y6z7a8b9c"}, f"expected a single head, got {heads}"
 
     # The migration's index list and the models' __table_args__ must agree.
     model_indexes = {
@@ -217,7 +216,7 @@ def test_phase3_migrations_import_and_chain_onto_the_existing_graph(monkeypatch)
 def test_backfill_sql_mirrors_the_python_regex_textually(monkeypatch):
     """Postgres-only SQL can't run on SQLite; pin the three patterns so a
     change to contact_key_from_call_id has to be made in both places."""
-    migration = _load_migration("cc2v3w4x5y6z_add_audio_call_lead_id", monkeypatch)
+    migration = _load_migration("ee4x5y6z7a8b_add_audio_call_lead_id", monkeypatch)
     for pattern in ("'^call_'", "'_[0-9a-f]{6,}$'", r"'_\d+\.\d+$'"):
         assert pattern in migration.CONTACT_KEY_SQL
 
