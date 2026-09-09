@@ -290,3 +290,31 @@ def test_active_facts_keep_insertion_order_within_one_call(db_session):
     texts = [r.text for r in facts_ledger.active_facts(db_session, lead.id)]
     assert texts == ["2 lakh", "price: a", "price: b", "price: c", "prospect: d", "prospect: e",
                      "location: Hyderabad"]
+
+
+# ---------------------------------------------------------------------------
+# The pipeline's entry point: what analyze_call returns
+# ---------------------------------------------------------------------------
+
+def test_record_analysis_facts_reads_the_facts_key(db_session):
+    org = _org(db_session)
+    lead = _lead(db_session, org.id)
+    call = _call(db_session, org.id, "call_analysis_facts", lead.id)
+    analysis = {"lead_verdict": "Warm", "facts": {
+        "budget": {"discussed": True, "value": "2 lakh", "evidence_turn": 3, "strength": "explicit"},
+        "objections": [{"text": "too costly", "turn": 3, "category": "price"}],
+    }}
+
+    rows = facts_ledger.record_analysis_facts(db_session, call, analysis)
+
+    assert [(r.category, r.text, r.turn) for r in rows] == [
+        ("budget", "2 lakh", 3), ("objection", "price: too costly", 3)]
+
+
+def test_record_analysis_facts_ignores_an_llm_mode_or_failed_analysis(db_session):
+    org = _org(db_session)
+    lead = _lead(db_session, org.id)
+    call = _call(db_session, org.id, "call_no_facts", lead.id)
+    assert facts_ledger.record_analysis_facts(db_session, call, {"lead_verdict": "Cold"}) == []
+    assert facts_ledger.record_analysis_facts(db_session, call, None) == []
+    assert facts_ledger.record_analysis_facts(db_session, call, {"facts": "not a dict"}) == []

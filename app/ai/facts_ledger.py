@@ -116,6 +116,19 @@ def record_facts(db: Session, call: Any, facts: CallFacts, *, lead_id: Optional[
     return inserted
 
 
+def record_analysis_facts(db: Session, call: Any, analysis: Optional[dict], *, lead_id: Optional[str] = None,
+                          org_id: Optional[str] = None, commit: bool = True) -> List[LeadFact]:
+    """`record_facts` for what `analyze_call` returns: reads the `facts`
+    key a facts-mode analysis carries (an llm-mode or failed analysis has
+    none — nothing is recorded, nothing raised). The one call the pipeline
+    makes after persisting an analysis."""
+    payload = (analysis or {}).get("facts")
+    if not isinstance(payload, dict):
+        return []
+    facts = CallFacts.model_validate(payload)
+    return record_facts(db, call, facts, lead_id=lead_id, org_id=org_id, commit=commit)
+
+
 def facts_block(rows: List[LeadFact], *, call_index_by_id: Optional[dict] = None) -> str:
     """Render active facts for a prompt: one line each, with provenance."""
     lines = []
@@ -130,5 +143,6 @@ def facts_block(rows: List[LeadFact], *, call_index_by_id: Optional[dict] = None
 
 __all__ = [
     "CONFIDENCE_EXPLICIT", "CONFIDENCE_WEAK", "CONFIDENCE_LISTED", "CONFIDENCE_NARRATIVE",
-    "FactCandidate", "normalise", "candidates_from_facts", "active_facts", "record_facts", "facts_block",
+    "FactCandidate", "normalise", "candidates_from_facts", "active_facts", "record_facts",
+    "record_analysis_facts", "facts_block",
 ]
