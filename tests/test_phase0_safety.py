@@ -233,3 +233,61 @@ def test_drop_dead_tables_migration_drops_children_first_and_is_idempotent(monke
 
         mod.upgrade()  # second run: nothing left to drop, must not raise
         assert op.dropped[3:] == []
+
+
+def test_a_dead_table_with_rows_is_kept_and_so_is_its_parent(monkeypatch):
+    """The cleanup must never be the reason production data disappears.
+
+    `call_extracted_data` held real extracted-call rows before the Bolna
+    integration was removed, and the downgrade cannot bring anything back. A
+    table that still has rows therefore stays — and so does any table it points
+    at, because dropping a parent out from under a kept child would fail on the
+    foreign key and take the deploy down with it.
+    """
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE agent_comparisons (id TEXT PRIMARY KEY)"))
+        conn.execute(text(
+            "CREATE TABLE agent_comparison_runs (id TEXT PRIMARY KEY, "
+            "comparison_id TEXT REFERENCES agent_comparisons(id))"
+        ))
+        conn.execute(text("CREATE TABLE agent_comparison_aggregates (id TEXT PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE call_extracted_data (id TEXT PRIMARY KEY)"))
+        # One row in the child, one in an unrelated dead table. Everything else empty.
+        conn.execute(text("INSERT INTO agent_comparisons (id) VALUES ('parent-1')"))
+        conn.execute(text(
+            "INSERT INTO agent_comparison_runs (id, comparison_id) VALUES ('run-1', 'parent-1')"
+        ))
+        conn.execute(text("INSERT INTO call_extracted_data (id) VALUES ('extracted-1')"))
+
+        op = _FakeOp(conn)
+        mod = _load_migration(monkeypatch, op)
+        mod.upgrade()
+
+        # Only the provably empty table went.
+        assert op.dropped == ["agent_comparison_aggregates"]
+        survivors = set(sa_inspect(conn).get_table_names())
+        assert {"agent_comparisons", "agent_comparison_runs", "call_extracted_data"} <= survivors
+        # The data itself is untouched.
+        assert conn.execute(text("SELECT COUNT(*) FROM call_extracted_data")).scalar_one() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM agent_comparison_runs")).scalar_one() == 1
+
+        mod.upgrade()  # re-running changes nothing while the rows are still there
+        assert op.dropped == ["agent_comparison_aggregates"]
+
+
+def test_an_empty_parent_is_dropped_once_its_child_is_empty_too(monkeypatch):
+    """The complement: with no rows anywhere, the whole dead set goes, children
+    first. This is what a production database that never used the feature sees."""
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE agent_comparisons (id TEXT PRIMARY KEY)"))
+        conn.execute(text(
+            "CREATE TABLE agent_comparison_runs (id TEXT PRIMARY KEY, "
+            "comparison_id TEXT REFERENCES agent_comparisons(id))"
+        ))
+        op = _FakeOp(conn)
+        mod = _load_migration(monkeypatch, op)
+        mod.upgrade()
+        assert op.dropped == ["agent_comparison_runs", "agent_comparisons"]
+        assert sa_inspect(conn).get_table_names() == []

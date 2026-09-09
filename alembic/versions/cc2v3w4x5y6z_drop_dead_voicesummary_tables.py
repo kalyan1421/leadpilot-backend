@@ -19,7 +19,17 @@ the model schema stop disagreeing about which tables exist.
 Guarded by an inspector check, like every recent migration here, so it is a
 no-op on a database that never had these tables (fresh CI databases, local
 SQLite) and safe to re-run.
+
+It is also guarded by a ROW COUNT. `call_extracted_data` in particular held
+real extracted-call data before the Bolna integration was removed, and this
+migration's downgrade cannot bring anything back. A table that still has rows
+is therefore left alone and reported, so the cleanup can never be the reason
+production data disappears; only provably empty tables are dropped. Re-run the
+migration (or drop by hand) once the remaining rows have been reviewed and
+exported.
 """
+
+import logging
 
 import sqlalchemy as sa
 
@@ -44,13 +54,46 @@ DEAD_TABLES = (
     "call_extracted_data",
 )
 
+log = logging.getLogger("alembic.runtime.migration")
+
+
+def _row_count(bind, table: str) -> int:
+    return bind.execute(sa.text(f'SELECT COUNT(*) FROM "{table}"')).scalar_one()
+
 
 def upgrade() -> None:
     bind = op.get_bind()
-    existing = set(sa.inspect(bind).get_table_names())
-    for table in DEAD_TABLES:
-        if table in existing:
-            op.drop_table(table)
+    inspector = sa.inspect(bind)
+    existing = set(inspector.get_table_names())
+    present = [t for t in DEAD_TABLES if t in existing]
+
+    # Never delete data. A table that still has rows stays, and so does anything
+    # it points at — dropping a parent out from under a kept child would fail on
+    # the foreign key and take the whole deploy down with it.
+    kept = {t for t in present if _row_count(bind, t)}
+    pending = sorted(kept)
+    while pending:
+        for fk in inspector.get_foreign_keys(pending.pop()):
+            referred = fk.get("referred_table")
+            if referred in present and referred not in kept:
+                kept.add(referred)
+                pending.append(referred)
+
+    for table in present:  # children before parents, per DEAD_TABLES
+        if table in kept:
+            continue
+        op.drop_table(table)
+        log.info("cc2v3w4x5y6z: dropped %s (empty)", table)
+
+    for table in present:
+        if table not in kept:
+            continue
+        rows = _row_count(bind, table)
+        log.warning(
+            "cc2v3w4x5y6z: KEPT %s (%s row(s)). Nothing in the application reads it, "
+            "but this migration does not delete data. Review or export it, then drop "
+            "it by hand.", table, rows,
+        )
 
 
 def downgrade() -> None:
