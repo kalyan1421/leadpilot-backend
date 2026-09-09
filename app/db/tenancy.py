@@ -38,17 +38,15 @@ INCLUDE_ALL_TENANTS = "include_all_tenants"
 TENANCY_STRICT_ENV = "TENANCY_STRICT"
 
 # Models that carry an org_id but are NOT tenant-filtered, by name (this
-# module must not import app.models). `User` is the identity directory: it is
-# how a tenant gets ESTABLISHED (login, register, the bearer lookup in
-# get_current_user — no tenant exists yet when those run), and its login
-# identifiers are unique across ALL orgs, so "does this email/phone already
-# exist?" in auth.py and team.py must see other orgs' rows to answer
-# correctly. Those checks keep their explicit cross-org semantics; the team
-# listing keeps its manual org_id filter. Pulling User under the hook is a
-# Phase 4 change: add INCLUDE_ALL_TENANTS to the four clash checks in
-# app/api/team.py first, then delete it from this set. A test pins this set
-# to exactly {"User"} so widening it is a visible decision.
-IDENTITY_BOOTSTRAP_MODELS = frozenset({"User"})
+# module must not import app.models). Empty since Phase 4: `User` used to be
+# exempt because it is how a tenant gets ESTABLISHED (login, register, the
+# bearer lookup) and its login identifiers are unique across ALL orgs. Those
+# bootstrap and global-uniqueness queries now opt out per statement with
+# INCLUDE_ALL_TENANTS (app/api/auth.py, app/api/team.py), so the directory
+# is scoped like everything else and a forgotten org filter on a User query
+# can no longer leak another org's people. A test pins this set to empty so
+# widening it is a visible decision.
+IDENTITY_BOOTSTRAP_MODELS: frozenset = frozenset()
 
 # org ids are String(255) uuids throughout the schema, hence str not int.
 current_org_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(

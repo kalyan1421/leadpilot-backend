@@ -150,10 +150,13 @@ def test_hook_discovers_every_model_with_an_org_id_column():
     assert len(expected) >= 15
 
 
-def test_only_the_identity_directory_is_exempt():
-    """Widening the exemption must be a visible decision, not a side effect."""
-    assert IDENTITY_BOOTSTRAP_MODELS == frozenset({"User"})
-    assert set(org_scoped_classes()) - set(ENFORCED) == {User}
+def test_nothing_is_exempt_from_the_hook():
+    """Phase 4 brought the identity directory under the hook; the bootstrap
+    queries opt out per statement instead (test_w2_auth_roles.py). Widening
+    the exemption again must be a visible decision, not a side effect."""
+    assert IDENTITY_BOOTSTRAP_MODELS == frozenset()
+    assert set(org_scoped_classes()) == set(ENFORCED)
+    assert User in ENFORCED
 
 
 # --------------------------------------------------------------------------
@@ -209,16 +212,17 @@ def test_tenant_filter_applies_through_joins_and_aliases(db_session, two_orgs):
         assert len(ids) == 1
 
 
-def test_user_is_not_filtered_by_the_hook(db_session, two_orgs):
-    """The exemption in IDENTITY_BOOTSTRAP_MODELS, pinned: login identifiers are
-    global, so a tenant-scoped User select would break the email/phone clash
-    checks in team.py (a 409 with the wrong message today, a duplicate-invite
-    500 once the DB constraint is the only guard left)."""
+def test_user_is_filtered_by_the_hook_and_opts_out_per_statement(db_session, two_orgs):
+    """Login identifiers are global, so the email/phone clash checks in
+    team.py/auth.py must still see other orgs' rows — via INCLUDE_ALL_TENANTS
+    on those statements, not a blanket exemption."""
     org_a, org_b = two_orgs
     db_session.add_all([_row(User, org_a), _row(User, org_b)])
     db_session.commit()
     with tenant(org_a):
-        assert {u.org_id for u in db_session.query(User).all()} == {org_a, org_b}
+        assert {u.org_id for u in db_session.query(User).all()} == {org_a}
+        both = db_session.query(User).execution_options(**ALL_TENANTS).all()
+        assert {u.org_id for u in both} == {org_a, org_b}
 
 
 # --------------------------------------------------------------------------
@@ -254,10 +258,12 @@ def test_strict_mode_raises_for_org_scoped_selects_with_no_tenant(db_session, tw
         with no_tenant():
             db_session.query(Lead).all()
 
-    # Still allowed with no tenant: non-scoped models, the identity directory,
-    # and an explicit opt-out.
+    # Still allowed with no tenant: non-scoped models and an explicit opt-out
+    # (which is what the auth bootstrap queries on User use).
     assert db_session.query(Organization).count() == 2
-    db_session.query(User).all()
+    with pytest.raises(TenantNotSetError):
+        db_session.query(User).all()
+    db_session.query(User).execution_options(**ALL_TENANTS).all()  # opt-out: no raise
     assert db_session.query(Lead).execution_options(**ALL_TENANTS).count() == 2
     with tenant(org_a):
         assert db_session.query(Lead).count() == 1
