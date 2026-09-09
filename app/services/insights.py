@@ -570,6 +570,9 @@ def wasted_leads(db: Session, org_id: str, threshold_days: int = 3) -> List[Dict
         )
         .order_by(Lead.created_at.asc())
     )
+    candidates = query.all()
+    if not candidates:
+        return []  # nothing to disqualify: don't pay for the legacy scan
     legacy_called = _legacy_called_keys(db, org_id)
     return [
         {
@@ -579,7 +582,7 @@ def wasted_leads(db: Session, org_id: str, threshold_days: int = 3) -> List[Dict
             "days_since_created": _days_since(now, created_at),
             "pipeline_stage": stage,
         }
-        for lead_id, name, contact_key, source, stage, created_at in query
+        for lead_id, name, contact_key, source, stage, created_at in candidates
         if contact_key not in legacy_called
     ]
 
