@@ -487,7 +487,9 @@ def refresh(request: Request, body: RefreshRequest, db: Session = Depends(get_db
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit("10/minute")
 def logout(
+    request: Request,
     body: LogoutRequest = LogoutRequest(),
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
     db: Session = Depends(get_db),
