@@ -43,7 +43,7 @@ def _phone_digits(phone: Optional[str]) -> str:
 
 
 @router.post("/sync", response_model=CallLogSyncResponse)
-async def sync_call_log(
+def sync_call_log(
     payload: CallLogSyncRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -146,7 +146,7 @@ async def sync_call_log(
 
 
 @router.get("", response_model=CallLogListResponse)
-async def list_call_log(
+def list_call_log(
     direction: Optional[str] = Query(None, pattern="^(inbound|outbound|missed)$"),
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,

@@ -24,7 +24,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.api.auth import get_current_user, require_role
+from app.api.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models import CaptureTelemetry, User
 from app.schemas_capture_telemetry import (
@@ -63,7 +63,7 @@ def clamp_details(details: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]
 
 
 @router.post("/capture-attempt", response_model=CaptureTelemetryResponse, status_code=201)
-async def report_capture_attempt(
+def report_capture_attempt(
     payload: CaptureTelemetryCreate,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -92,8 +92,8 @@ async def report_capture_attempt(
 
 
 @router.get("/capture-stats", response_model=CaptureStatsResponse)
-async def capture_stats(
-    current_user: User = Depends(require_role("founder", "admin")),
+def capture_stats(
+    current_user: User = Depends(require_permission("telemetry:read")),
     db: Session = Depends(get_db),
 ):
     """Org-scoped aggregate: capture-attempt counts grouped by outcome and
@@ -128,10 +128,10 @@ async def capture_stats(
 
 
 @router.get("/capture-diagnostics", response_model=CaptureDiagnosticsResponse)
-async def capture_diagnostics(
+def capture_diagnostics(
     limit: int = Query(default=20, ge=1, le=100),
     manufacturer: Optional[str] = Query(default=None, max_length=100),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("telemetry:read")),
     db: Session = Depends(get_db),
 ):
     """Most recent capture reports for this org, `details` included.

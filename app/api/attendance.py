@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.auth import get_current_user, require_role
+from app.api.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models import Attendance, User
 from app.utils.notifications import add_notification
@@ -97,7 +97,7 @@ def _to_record_response(record: Attendance, telecaller_name: Optional[str] = Non
 
 
 @router.post("/check-in", response_model=AttendanceRecordResponse)
-async def check_in(
+def check_in(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -151,7 +151,7 @@ async def check_in(
 
 
 @router.post("/check-out", response_model=AttendanceRecordResponse)
-async def check_out(
+def check_out(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -185,7 +185,7 @@ async def check_out(
 
 
 @router.get("/today", response_model=Optional[AttendanceRecordResponse])
-async def get_today(
+def get_today(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -201,11 +201,11 @@ async def get_today(
 
 
 @router.get("", response_model=AttendanceListResponse)
-async def list_attendance(
+def list_attendance(
     from_date: Optional[date_type] = Query(None),
     to_date: Optional[date_type] = Query(None),
     telecaller_id: Optional[str] = Query(None),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("attendance:read")),
     db: Session = Depends(get_db),
 ):
     if to_date is None:
@@ -234,7 +234,7 @@ async def list_attendance(
 
 
 @router.get("/mine", response_model=AttendanceListResponse)
-async def list_my_attendance(
+def list_my_attendance(
     days: int = Query(7, ge=1, le=90),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -252,7 +252,7 @@ async def list_my_attendance(
 
 
 @router.post("/{record_id}/close", response_model=AttendanceRecordResponse)
-async def close_own_shift(
+def close_own_shift(
     record_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -291,10 +291,10 @@ async def close_own_shift(
 
 
 @router.patch("/{record_id}", response_model=AttendanceRecordResponse)
-async def correct_attendance(
+def correct_attendance(
     record_id: str,
     body: AttendanceCorrectionRequest,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("attendance:write")),
     db: Session = Depends(get_db),
 ):
     """Founder/admin correction — set the real check-out time on a record (e.g. a
