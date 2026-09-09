@@ -1,9 +1,10 @@
 """Small expiring locks: `SET key NX PX ttl` on Redis, a dict in-process otherwise.
 
 Used for the pre-call brief's "one generation per contact at a time" guard and
-its failure cooldown. Before Phase 1 those were module-global sets in
-app.api.calls — correct for one process, silently wrong for two (a second web
-worker or a Celery worker each started their own duplicate, paid LLM job).
+its failure cooldown (app.services.memory). Before Phase 1 those were
+module-global sets in the calls router — correct for one process, silently
+wrong for two (a second web worker or a Celery worker each started their own
+duplicate, paid LLM job).
 
 Every key carries a TTL. For an in-flight guard the TTL is only the dead-holder
 safety net (a worker killed mid-job never releases), so it should be well above

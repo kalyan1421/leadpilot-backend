@@ -57,9 +57,12 @@ def _rebuild_memory_async(call_id, org_id):
 db.query(User).execution_options(**{INCLUDE_ALL_TENANTS: True}).filter(...)
 ```
 
-`TENANCY_STRICT` is off by default. Turn it on once every `threading.Thread`
-worker in `app/api/calls.py` (`_rebuild_memory_async`, `_precall_brief_job`,
-recovery dispatch) sets its tenant.
+`TENANCY_STRICT` is off by default. Every background path now sets its
+tenant: the recording pipeline (`app.services.pipeline.run_pipeline`), the
+memory rebuild and the pre-call brief (`app.services.memory`) each read the
+call's org under `no_tenant()` and then run every stage inside
+`tenant(org_id)`, and startup recovery is explicit about being a system path.
+The remaining blocker is the routers outside the calls/intelligence pair.
 
 ## What is not covered
 

@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 # Eager-mode analogue of `celery worker --concurrency=N`: how many detached
 # tasks may run at once in this process. 3 matches the pre-Phase-1 recovery
-# executor cap (see app.services.pipeline.RECOVERY_MAX_CONCURRENT).
+# executor cap (re-exported as app.services.pipeline.RECOVERY_MAX_CONCURRENT).
 # Phase-0 owns config.py; this should move to Settings once that lands.
 EAGER_CONCURRENCY = max(1, int(os.environ.get("WORKER_EAGER_CONCURRENCY", "3")))
 

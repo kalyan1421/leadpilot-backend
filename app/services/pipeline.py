@@ -33,8 +33,9 @@ from app.workers.tasks import BRIEF_JOB_PREFIX, MEMORY_JOB_PREFIX, process_recor
 
 logger = logging.getLogger(__name__)
 
-# How many recovered pipelines may run at once in eager mode (the worker's
-# concurrency decides with a broker).
+# How many recovered pipelines may run at once. Crash recovery used to own an
+# executor with this cap; it now simply inherits the dispatcher's, and keeps
+# the name so the cap can be asserted from here.
 RECOVERY_MAX_CONCURRENT = EAGER_CONCURRENCY
 
 # Broker mode only: a queued/running row younger than the task hard time
