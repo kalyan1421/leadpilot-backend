@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 import app.database as app_database
 from app.ratelimit import limiter
+from app.api.admin_ai import router as admin_ai_router  # Phase 6: founder-facing AI cost/drift page
 from app.api.attendance import router as attendance_router
 from app.api.auth import router as auth_router
 from app.api.call_log import router as call_log_router
@@ -153,6 +154,7 @@ app.include_router(attendance_router)
 app.include_router(follow_ups_router)
 app.include_router(call_log_router)
 app.include_router(telemetry_router)
+app.include_router(admin_ai_router)  # /api/admin/ai/* — own prefix, no overlap with the routers above
 
 
 @app.on_event("startup")
