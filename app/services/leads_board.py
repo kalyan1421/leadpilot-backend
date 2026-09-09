@@ -133,7 +133,16 @@ class LatestAnalyses:
         self.by_key = by_key
 
     @classmethod
-    def load(cls, db: Session, org_id: str) -> "LatestAnalyses":
+    def load(cls, db: Session, org_id: str, *, since: Optional[datetime] = None) -> "LatestAnalyses":
+        """`since` bounds the scan to calls at or after that instant.
+
+        The org-wide aggregates pass it (a verdict from last year is not
+        "this period's lead quality", and the bound keeps the window function
+        off the whole history). `board` and `lead_detail` deliberately do NOT:
+        they render one named lead's own latest score, which must not blank
+        out because that lead has been quiet — a bounded read there would show
+        an empty score column for a real, scored lead.
+        """
         rn = (
             func.row_number()
             .over(
@@ -153,8 +162,10 @@ class LatestAnalyses:
             )
             .join(LeadAnalysis, LeadAnalysis.call_id == AudioCall.call_id)
             .filter(AudioCall.org_id == org_id, LeadAnalysis.status == "completed")
-            .subquery("ranked")
         )
+        if since is not None:
+            ranked = ranked.filter(AudioCall.timestamp >= since)
+        ranked = ranked.subquery("ranked")
         rows = (
             db.query(
                 ranked.c.call_id, ranked.c.lead_id, ranked.c.timestamp,
