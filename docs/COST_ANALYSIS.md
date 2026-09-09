@@ -5,6 +5,13 @@
 
 </div>
 
+> **Live source (Phase 6, 2026-09-09):** the numbers on this page are a snapshot. The
+> same figures from real traffic — per day, per stage, per telecaller, with p95 latency
+> and a 30-day projection that includes STT — are served by `GET /api/admin/ai/cost`,
+> `/projection` and `/calls/{call_id}/generations` (founder/admin), read from the
+> `llm_generations` ledger. See `docs/AI_OPERATIONS.md` §3. Re-check this page against
+> `/projection` before quoting it.
+
 > **This document was rewritten from scratch on 2026-09-08.** The previous version
 > (24 Aug 2026) put the all-in cost at **₹5,600/telecaller/month**. That was wrong by
 > about 2.5x, for two compounding reasons — see [§6](#6-why-the-previous-version-was-wrong).

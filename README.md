@@ -118,8 +118,56 @@ Swapping the reasoning model is a config change — see [BACKEND_INTEGRATION.md]
   A dimension needs both before anyone is coached on it. Every dimension is `beta` until
   `gold_set_eval.py` promotes it (see `config/score_dimensions.json`).
 - **Cost:** [COST_ANALYSIS.md](COST_ANALYSIS.md) — STT dominates (~₹45/hr of audio); LLM is a rounding error.
-- **AWS:** swap the in-process recovery for an SQS/Celery worker on `processing_jobs`; `STORAGE_MODE=s3`;
-  paid Sarvam tier; managed Postgres. The code is built to port without changes.
+- **Scaling out:** `render.yaml` declares web + worker + Redis; see "Workers" below. `STORAGE_MODE=s3`
+  and a managed Postgres are configuration, not code changes.
+
+## Workers
+
+The paid, slow work — transcribe + analyse a recording, rebuild a contact's memory bubble, generate a
+pre-call brief — runs as **Celery tasks** (`app/workers/`) on a **Redis** broker. The web process only
+enqueues; `processing_jobs` remains the user-visible status the mobile app polls. Queues are per
+provider (`stt`, `llm`, `memory`, `translate`, `default`) so a Sarvam outage does not block Gemini work.
+
+**Locally, with Redis** (the production shape):
+
+```bash
+export REDIS_URL=redis://localhost:6379/0        # also backs the rate limiter and the brief locks
+uvicorn app.main:app --reload                     # web
+celery -A app.workers.celery_app worker -Q default,stt,llm,translate,memory -l info   # worker
+```
+
+**Without `REDIS_URL`** the app runs Celery in *eager* mode: tasks execute inside the web process
+(after the response, so `POST /upload` still returns 202 and the app polls as usual; briefs and
+recovery on a small bounded thread pool). This is for development and the test suite only — work
+dies with the process and there is no cross-process lock. `STORAGE_MODE=local` also only works in
+eager mode or with a volume shared with the worker container.
+
+Tasks are idempotent and acked late (`task_acks_late`, `task_reject_on_worker_lost`), so a worker
+that dies mid-job hands it back to the broker rather than losing it; startup `recover_stuck_jobs()`
+re-enqueues rows that are explicitly failed or stale for longer than the task time limit. On Render,
+`render.yaml` provisions the worker and a Key Value instance and moves `alembic upgrade head` to the
+pre-deploy step.
+
+## Runbook: schema, health, errors
+
+- **Schema migrations.** Alembic owns the schema; the app never calls `create_all` (it did until
+  2026-09-08, and the combination caused the 2026-09-07 outage described in the `Dockerfile`). The container
+  start command runs `alembic upgrade head && uvicorn ...`, so every deploy migrates before it serves and a
+  broken migration fails the deploy instead of the site. This is safe only while Render runs **one
+  instance**: once the service is scaled beyond that, set `alembic upgrade head` as the service's
+  **Pre-Deploy Command** in Render and drop it from the start command, so two instances can never race
+  each other applying the same revision.
+- **Adding a migration.** Chain it onto the current head (`alembic heads`), guard it with an inspector check
+  (see `alembic/versions/aa0t1u2v3w4x_*`), and never create or alter a table from application code.
+- **Health.** `GET /health` runs `SELECT 1`: `200 {"status":"ok","db":"ok"}` or
+  `503 {"status":"degraded","db":"unreachable"}`. Point Render's health check at it.
+- **Errors.** Every response carries an `X-Request-ID` header (an upstream one is honoured, otherwise a
+  uuid is minted); a 500 body includes the same `request_id`, so ask the user for it and grep the logs.
+  Set `SENTRY_DSN` (and optionally `SENTRY_ENVIRONMENT`, default `production`) to have unhandled
+  exceptions reported to Sentry; unset means off.
+- **API docs.** `/docs`, `/redoc`, `/openapi.json` are served only when `DEBUG=true`.
+- **CI.** `.github/workflows/ci.yml` lints (`ruff`), applies the migrations to a Postgres 16 service
+  container in the same shape production has, and runs the test suite on every push and PR.
 
 ## License
 

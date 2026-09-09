@@ -1,0 +1,109 @@
+# Nightly measurement loop (architecture audit §5.5, Phase 6).
+#
+#   eval-smoke      free, no secrets: gold-set label coverage + stored-score MAE
+#                   check (scripts/eval_smoke.py). Never calls a provider.
+#   score-variance  costs real credits: re-scores 3 fixed calls x 3 runs
+#                   (scripts/score_variance.py). Manual dispatch only.
+#
+# Not part of ci.yml on purpose: neither gates a merge. This is the nightly
+# reading of the dials, and its history is the evidence the trust gate needs.
+name: Nightly AI eval
+
+on:
+  schedule:
+    - cron: "0 2 * * *"      # 02:00 UTC daily (07:30 IST)
+  workflow_dispatch:
+
+jobs:
+  eval-smoke:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: leadpilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Same placeholders as ci.yml: enough for app.config to import. The
+      # script makes no provider call, so these are never sent anywhere.
+      ALLOW_INSECURE_JWT_SECRET: "true"
+      REASONING_PROVIDER: gemini
+      GEMINI_API_KEYS: ci-dummy
+      SARVAM_API_KEYS: ci-dummy
+      STORAGE_MODE: local
+      AI_LEDGER_ENABLED: "0"
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/leadpilot
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      # Identical to ci.yml's migration step (see the comment there for why
+      # the chain is stamped rather than replayed from empty).
+      - name: Migrations apply on Postgres
+        run: |
+          python -c "from app.database import engine; from app.models import Base; Base.metadata.create_all(engine)"
+          alembic stamp y8r9s0t1u2v3
+          alembic upgrade head
+
+      # Exit 0 while the gold set is unlabelled (today: 0/150); exit 1 once a
+      # labelled dimension misses its MAE bar. A fresh CI database holds no
+      # analyses, so the MAE half only bites when DATABASE_URL points at the
+      # eval database — see docs/AI_OPERATIONS.md.
+      - name: Eval smoke (coverage + stored-score MAE, no provider calls)
+        run: python scripts/eval_smoke.py
+
+  score-variance:
+    # Spends provider credits: one full analysis per run. Never on the
+    # schedule, only when a human dispatches the workflow.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      ALLOW_INSECURE_JWT_SECRET: "true"
+      STORAGE_MODE: local
+      AI_LEDGER_ENABLED: "0"
+      REASONING_PROVIDER: ${{ vars.EVAL_REASONING_PROVIDER || 'gemini' }}
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+      SARVAM_API_KEYS: ${{ secrets.SARVAM_API_KEYS }}
+      DATABASE_URL: ${{ secrets.EVAL_DATABASE_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Repeatability (3 calls x 3 runs)
+        run: python scripts/score_variance.py --runs 3 --limit 3 --out score_variance.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: score-variance-${{ github.run_id }}
+          path: score_variance.json
+          if-no-files-found: warn
+          retention-days: 90

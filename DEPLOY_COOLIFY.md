@@ -102,28 +102,34 @@ Two options:
 
 ## Step 6 — Deploy
 
-Click **Deploy**. Watch the build/deploy logs. On success, `/health` should return `{"status":"healthy"}`.
+Click **Deploy**. Watch the build/deploy logs. On success, `/health` should return `{"status":"ok","db":"ok"}` —
+it runs `SELECT 1` against the database, so a 503 `{"status":"degraded","db":"unreachable"}` means the
+app is up but `DATABASE_URL` is wrong or the DB is unreachable.
 
-## Step 7 — Migrations (run once)
+## Step 7 — Migrations
 
-On first boot, `app/main.py` runs `Base.metadata.create_all`, which creates tables from the models on the empty DB — enough to start. To keep Alembic history consistent for **future** migrations, run once after the first deploy (Coolify → resource → **Terminal / Execute Command**):
-
-```bash
-alembic upgrade head
-```
-
-Better long-term: make migrations part of every deploy by overriding the start command (Coolify → resource → **Start Command**) to:
+**Alembic is the sole owner of the schema.** The app no longer creates tables at startup
+(`Base.metadata.create_all` was removed from `app/main.py` after the 2026-09-07 outage it caused — see the
+comment in the `Dockerfile`). The image's start command already runs the migrations before serving:
 
 ```
 sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
 ```
 
+so nothing needs to be run by hand on first boot or on later deploys. A failed migration aborts the boot,
+which on Coolify fails the deploy and leaves the previous container serving — that is the intended direction.
+
+If you ever override the **Start Command** in Coolify, keep the `alembic upgrade head &&` prefix. If the
+service is scaled to more than one container, move the migration out of the start command and into a
+single pre-deploy step instead, so two containers cannot race each other applying the same revision.
+
 ## Step 8 — Verify
 
 ```bash
-curl http://49.13.30.199:8080/health        # or your https domain
-# open /docs in a browser to sanity-check the API surface
+curl http://49.13.30.199:8080/health        # or your https domain -> {"status":"ok","db":"ok"}
 ```
+
+`/docs`, `/redoc` and `/openapi.json` are only served when `DEBUG=true`; in production they return 404 by design.
 
 Then point the Flutter app / web portal at the new `NEXT_PUBLIC_API_URL` and test an auth + upload flow end to end.
 
@@ -133,3 +139,25 @@ Then point the Flutter app / web portal at the new `NEXT_PUBLIC_API_URL` and tes
 - Every `git push` to `main` auto-deploys (enable "Auto Deploy" on the resource, on by default).
 - Set `CORS_ORIGINS` the moment you know the deployed frontend URL — a wrong/missing origin is the #1 cause of "works in curl, fails in browser".
 - Turn on Coolify's scheduled backups only if you add a Coolify-managed Postgres later; with Supabase, backups are Supabase's job.
+
+## Step 7 — Workers (Celery + Redis)
+
+Since Phase 1 of the architecture plan the transcribe/analyse pipeline, memory rebuilds and
+pre-call briefs run on a Celery worker (`app/workers/`). On Coolify:
+
+1. Add a **Redis** resource (any Redis 6+; set `maxmemory-policy noeviction` — a broker must
+   never evict queued jobs) and put its URL in the web service env as `REDIS_URL`.
+   The same variable also backs the rate limiter and the brief locks.
+2. Add a second service from the **same repo/Dockerfile** with the start command overridden:
+
+   ```
+   celery -A app.workers.celery_app worker -Q default,stt,llm,translate,memory --concurrency=4 -l info
+   ```
+
+   Give it the same env as the web service (`DATABASE_URL`, `SARVAM_API_KEYS`, `GEMINI_API_KEYS`,
+   `SUPABASE_*`, `STORAGE_MODE=supabase`, `REDIS_URL`). No port, no health check.
+3. `STORAGE_MODE=local` does not work across two containers — the worker cannot see the web
+   container's disk. Use Supabase Storage (Step 2).
+
+If `REDIS_URL` is unset the web service runs the tasks itself (eager mode). That keeps a single
+container working but is a development mode: a redeploy loses in-flight work.

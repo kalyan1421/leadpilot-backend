@@ -39,7 +39,6 @@ class Settings(BaseSettings):
     # English is available on demand from the translation endpoint.
     sarvam_stt_mode: str = "codemix"             # codemix | transcribe | verbatim | translit
     sarvam_translate_model: str = "mayura:v1"
-    sarvam_output_language: str = "English"      # language for analysis text (notes/summaries/key_points/memory)
     # HTTP read timeout for Sarvam chat calls. sarvam-105b is a REASONING model: a
     # structured brief with full org context + contact memory takes ~60-90s wall-clock,
     # which trips the SDK's short default timeout. Only background work makes calls
@@ -106,6 +105,12 @@ class Settings(BaseSettings):
     # point a path at, so prod sets the raw JSON content instead.
     firebase_service_account_file: Optional[str] = None
     firebase_service_account_json: Optional[str] = None
+
+    # Error reporting (Sentry). Unset -> never initialised, so local/dev/test
+    # boots are unaffected. Environment defaults to "production" in app/main.py
+    # so a forgotten SENTRY_ENVIRONMENT never files prod errors under "dev".
+    sentry_dsn: Optional[str] = None
+    sentry_environment: Optional[str] = None
 
     class Config:
         env_file = ".env"

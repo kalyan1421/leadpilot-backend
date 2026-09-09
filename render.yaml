@@ -1,0 +1,85 @@
+# Render Blueprint — three deployable units, one image (see Dockerfile).
+#
+#   leadpilot-api      FastAPI web service. Migrations run in preDeployCommand
+#                      (a failed migration fails the deploy; the previous
+#                      version keeps serving) so the container command is just
+#                      uvicorn — two instances can no longer race alembic.
+#   leadpilot-worker   Celery worker consuming every queue (app/workers).
+#   leadpilot-redis    Render Key Value (Redis): Celery broker + result
+#                      backend, rate-limit counters, brief locks.
+#
+# Secrets are `sync: false`: set them once in the dashboard, shared through the
+# env group so web and worker can never drift apart.
+
+envVarGroups:
+  - name: leadpilot-shared
+    envVars:
+      - key: DATABASE_URL            # Supabase SESSION pooler (IPv4), not the direct host
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: SARVAM_API_KEYS
+        sync: false
+      - key: GEMINI_API_KEYS
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: STORAGE_MODE
+        value: supabase              # local storage is not shared with the worker container
+      - key: SUPABASE_STORAGE_BUCKET
+        value: audio-calls
+      - key: REASONING_PROVIDER
+        value: gemini
+      - key: DEBUG
+        value: "false"
+
+services:
+  - type: web
+    name: leadpilot-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    numInstances: 1
+    healthCheckPath: /health
+    preDeployCommand: alembic upgrade head
+    dockerCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - fromGroup: leadpilot-shared
+      - key: CORS_ORIGINS
+        sync: false
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: leadpilot-redis
+          property: connectionString
+
+  - type: worker
+    name: leadpilot-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    numInstances: 1
+    # --concurrency is the cap on simultaneous pipelines (each is one paid STT
+    # + LLM run); raise it with the Sarvam/Gemini rate limits, not before.
+    dockerCommand: celery -A app.workers.celery_app worker -Q default,stt,llm,translate,memory --concurrency=4 -l info
+    envVars:
+      - fromGroup: leadpilot-shared
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: leadpilot-redis
+          property: connectionString
+
+  - type: keyvalue
+    name: leadpilot-redis
+    plan: starter
+    ipAllowList: []                  # internal network only
+    # A broker must never evict queued jobs; allkeys-lru would silently drop
+    # uploads under memory pressure.
+    maxmemoryPolicy: noeviction

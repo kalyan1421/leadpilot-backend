@@ -12,7 +12,7 @@ from collections import Counter
 
 from app.database import SessionLocal
 from app.models import AudioCall, LeadAnalysis
-from app.utils.s3 import get_storage_manager
+from app.storage import StorageError, get_storage, resolved_path
 from app.utils.sarvam import transcribe_file
 from app.utils.lead_analyzer import analyze_call
 from app.utils.memory_bubble import contact_key_from_call_id
@@ -38,9 +38,14 @@ def _transcribe_with_retry(path, attempts: int = 3):
     raise last
 
 
+def _audio_url(call) -> str:
+    """The stored object for a call: its own URL, or whatever the configured
+    backend still has under that call_id (rows imported before the column)."""
+    return call.audio_file_url or get_storage().find(call.call_id)
+
+
 def main(force: bool = False):
     from app.api.calls import _build_and_store_memory
-    manager = get_storage_manager()
     db = SessionLocal()
     done = failed = skipped = 0
     try:
@@ -53,13 +58,18 @@ def main(force: bool = False):
                 rec0 = db.query(LeadAnalysis).filter(LeadAnalysis.call_id == call.call_id).first()
                 analysed = bool(rec0) and rec0.status == "completed"
                 already = diarized and analysed   # only skip fully-processed calls (so partial/failed get retried)
-                path = manager.get_audio_file_path(call.call_id)
-                if not path or not os.path.exists(path):
-                    print(f"[{i}/{len(calls)}] {call.call_id}: no local audio — skip"); skipped += 1; continue
+                url = _audio_url(call)
+                if not url:
+                    print(f"[{i}/{len(calls)}] {call.call_id}: no stored audio — skip"); skipped += 1; continue
                 if already and not force:
                     print(f"[{i}/{len(calls)}] {call.call_id}: already diarized + analysed — skip"); skipped += 1; continue
                 print(f"[{i}/{len(calls)}] {call.call_id}: re-transcribing (Sarvam diarized)...")
-                r = _transcribe_with_retry(path)
+                try:
+                    # A remote backend's temp download is cleaned up on exit.
+                    with resolved_path(url) as path:
+                        r = _transcribe_with_retry(path)
+                except StorageError as e:
+                    print(f"[{i}/{len(calls)}] {call.call_id}: audio unreadable ({e}) — skip"); skipped += 1; continue
                 tns = r.get("turns") or []
                 if not tns:
                     print(f"  no turns ({r.get('error')}) — skip"); failed += 1; continue

@@ -6,7 +6,6 @@ founder dashboard's "missed follow-up rate" leakage metric had no real source
 data. This gives the telecaller app somewhere real to sync to.
 """
 
-import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -33,7 +32,7 @@ router = APIRouter(prefix="/api/follow-ups", tags=["follow-ups"])
 
 
 @router.get("", response_model=FollowUpListResponse)
-async def list_follow_ups(
+def list_follow_ups(
     include_completed: bool = Query(False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -52,7 +51,7 @@ async def list_follow_ups(
 
 
 @router.post("", response_model=FollowUpResponse, status_code=status.HTTP_201_CREATED)
-async def create_follow_up(
+def create_follow_up(
     payload: FollowUpCreate,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -141,10 +140,9 @@ async def create_follow_up(
     # A telecaller scheduling their own follow-up needs no push — they were
     # standing in the app when they made it.
     if owner_id != current_user.id:
-        # Blocking HTTPS round-trip to Google; offloaded so it doesn't park the
-        # event loop, same as the stage-change push in dashboard.py.
-        await asyncio.to_thread(
-            send_push_to_user,
+        # Blocking HTTPS round-trip to Google; this handler is sync, so it
+        # holds a threadpool thread rather than the event loop.
+        send_push_to_user(
             db, owner_id,
             title="Follow-up scheduled for you",
             body=(payload.note or "A follow-up was added to your list")
@@ -155,7 +153,7 @@ async def create_follow_up(
 
 
 @router.patch("/{follow_up_id}", response_model=FollowUpResponse)
-async def update_follow_up(
+def update_follow_up(
     follow_up_id: str,
     payload: FollowUpUpdate,
     current_user: User = Depends(get_current_user),
@@ -200,7 +198,7 @@ async def update_follow_up(
 
 
 @router.delete("/{follow_up_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_follow_up(
+def delete_follow_up(
     follow_up_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),

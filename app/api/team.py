@@ -5,7 +5,6 @@ user directly with a generated temp password returned once in the response; the
 founder shares it manually. Real email invites are a flagged follow-up, not built here.
 """
 
-import asyncio
 import logging
 import secrets
 import string
@@ -17,11 +16,13 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_role
+from app.api.auth import require_permission
 from app.database import get_db
+from app.db.tenancy import INCLUDE_ALL_TENANTS
 from app.models import AudioCall, Lead, LeadAnalysis, User
 from app.utils.lead_intelligence import averaged_debrief_dimensions
 from app.utils.push_notifications import send_push_to_user
+from app.schemas_auth import Role
 from app.schemas_team import (
     InviteMemberRequest,
     InviteMemberResponse,
@@ -36,7 +37,14 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/team", tags=["team"])
 
-VALID_ROLES = {"founder", "admin", "ad_manager", "telecaller"}
+VALID_ROLES = frozenset(r.value for r in Role)
+
+# users.email and users.phone are GLOBALLY unique (see models.User), not
+# unique-per-org, so every clash check below must look past the caller's
+# tenant — scoping them to current_user.org_id would pass the check and then
+# blow up on the DB constraint at commit. Under the tenant hook that means an
+# explicit per-statement opt-out; nothing else in this module needs one.
+_ALL_TENANTS = {INCLUDE_ALL_TENANTS: True}
 
 
 def _generate_temp_password() -> str:
@@ -128,8 +136,8 @@ def _to_member_response(user: User, metrics: Dict[str, object]) -> TeamMemberRes
 
 
 @router.get("", response_model=List[TeamMemberResponse])
-async def list_team(
-    current_user: User = Depends(require_role("founder", "admin")),
+def list_team(
+    current_user: User = Depends(require_permission("team:read")),
     db: Session = Depends(get_db),
 ):
     members = db.query(User).filter(User.org_id == current_user.org_id).all()
@@ -138,20 +146,19 @@ async def list_team(
 
 
 @router.post("/invite", response_model=InviteMemberResponse, status_code=status.HTTP_201_CREATED)
-async def invite_member(
+def invite_member(
     body: InviteMemberRequest,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("team:write")),
     db: Session = Depends(get_db),
 ):
     """Telecallers log into the mobile app with this email + the returned
     temp_password (email/password, not phone/OTP — that's parked for later).
     They don't get a web account; phone is stored as contact info for now."""
-    if body.role not in VALID_ROLES:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"role must be one of {sorted(VALID_ROLES)}")
-    if body.role == "founder" and current_user.role != "founder":
+    # body.role is already a Role (an unknown one was a 422 before we got here).
+    if body.role is Role.founder and current_user.role != Role.founder:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only a founder can grant the founder role")
     email = body.email.lower()
-    existing_by_email = db.query(User).filter(func.lower(User.email) == email).first()
+    existing_by_email = db.query(User).execution_options(**_ALL_TENANTS).filter(func.lower(User.email) == email).first()
     if existing_by_email is not None:
         if existing_by_email.org_id == current_user.org_id:
             raise HTTPException(
@@ -160,7 +167,7 @@ async def invite_member(
             )
         raise HTTPException(status.HTTP_409_CONFLICT, detail="This email is already registered to another account")
     if body.phone:
-        existing_by_phone = db.query(User).filter(User.phone == body.phone).first()
+        existing_by_phone = db.query(User).execution_options(**_ALL_TENANTS).filter(User.phone == body.phone).first()
         if existing_by_phone is not None:
             if existing_by_phone.org_id == current_user.org_id:
                 raise HTTPException(
@@ -177,7 +184,7 @@ async def invite_member(
         phone=body.phone,
         hashed_password=hash_password(temp_password),
         name=body.name,
-        role=body.role,
+        role=body.role.value,
         must_reset_password=True,
     )
     db.add(user)
@@ -202,10 +209,10 @@ async def invite_member(
 
 
 @router.patch("/{user_id}", response_model=TeamMemberResponse)
-async def update_member(
+def update_member(
     user_id: str,
     body: UpdateMemberRequest,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("team:write")),
     db: Session = Depends(get_db),
 ):
     user = db.query(User).filter(User.id == user_id, User.org_id == current_user.org_id).first()
@@ -251,11 +258,9 @@ async def update_member(
         )
 
     if body.role is not None:
-        if body.role not in VALID_ROLES:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"role must be one of {sorted(VALID_ROLES)}")
-        if body.role == "founder" and current_user.role != "founder":
+        if body.role is Role.founder and current_user.role != Role.founder:
             raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only a founder can grant the founder role")
-        user.role = body.role
+        user.role = body.role.value
     deactivated = False
     if body.is_active is not None:
         if user.id == current_user.id and body.is_active is False:
@@ -280,7 +285,12 @@ async def update_member(
     if body.email is not None:
         email = body.email.strip().lower()
         if email != (user.email or "").lower():
-            clash = db.query(User).filter(func.lower(User.email) == email, User.id != user.id).first()
+            clash = (
+                db.query(User)
+                .execution_options(**_ALL_TENANTS)
+                .filter(func.lower(User.email) == email, User.id != user.id)
+                .first()
+            )
             if clash is not None:
                 if clash.org_id == current_user.org_id:
                     raise HTTPException(
@@ -300,7 +310,12 @@ async def update_member(
         phone = body.phone.strip() or None
         if phone != user.phone:
             if phone is not None:
-                clash = db.query(User).filter(User.phone == phone, User.id != user.id).first()
+                clash = (
+                    db.query(User)
+                    .execution_options(**_ALL_TENANTS)
+                    .filter(User.phone == phone, User.id != user.id)
+                    .first()
+                )
                 if clash is not None:
                     if clash.org_id == current_user.org_id:
                         raise HTTPException(
@@ -337,12 +352,10 @@ async def update_member(
             user.id, current_user.org_id, current_user.id, ",".join(changed),
         )
     if deactivated:
-        # messaging.send() is a blocking HTTPS round-trip to Google — called
-        # straight from this async handler it parks the whole event loop for
-        # every other request in flight. Offloaded like the LLM calls in
-        # calls.py.
-        await asyncio.to_thread(
-            send_push_to_user,
+        # messaging.send() is a blocking HTTPS round-trip to Google. This
+        # handler is sync (FastAPI runs it in its threadpool), so the call
+        # blocks only this worker thread, never the event loop.
+        send_push_to_user(
             db, user.id,
             title="Account deactivated",
             body="Your account has been deactivated by your founder",
@@ -353,10 +366,10 @@ async def update_member(
 
 
 @router.post("/{user_id}/reset-password", response_model=InviteMemberResponse)
-async def reset_member_password(
+def reset_member_password(
     user_id: str,
     body: SetPasswordRequest = SetPasswordRequest(),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("team:write")),
     db: Session = Depends(get_db),
 ):
     """Sets a team member's password when their temp password is lost, needs
@@ -380,9 +393,9 @@ async def reset_member_password(
     # The new password itself never goes in the push payload — FCM isn't a
     # secure channel for it, and the founder already shares it out of band
     # (same as invite_member). This just tells the telecaller to expect it.
-    # Blocking Firebase round-trip — off the event loop (see update_member).
-    await asyncio.to_thread(
-        send_push_to_user,
+    # Blocking Firebase round-trip; sync handler, so it holds a threadpool
+    # thread, not the event loop (see update_member).
+    send_push_to_user(
         db, user.id,
         title="Password reset",
         body="Your founder reset your password — ask them for the new one",
@@ -394,10 +407,10 @@ async def reset_member_password(
 
 
 @router.post("/{user_id}/notification", status_code=status.HTTP_200_OK)
-async def send_member_notification(
+def send_member_notification(
     user_id: str,
     body: SendNotificationRequest,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("team:write")),
     db: Session = Depends(get_db),
 ):
     """Sends a founder-authored push to one active telecaller in their org."""
@@ -425,11 +438,9 @@ async def send_member_notification(
     if not title or not message:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Title and message are required")
 
-    # Blocking Firebase round-trip — off the event loop (see update_member).
-    # This one is the worst offender: the founder waits on the result, so the
-    # loop would be stalled for the full send latency, not just fire-and-forget.
-    sent = await asyncio.to_thread(
-        send_push_to_user,
+    # Blocking Firebase round-trip; sync handler, so the founder waits on a
+    # threadpool thread and the event loop keeps serving everyone else.
+    sent = send_push_to_user(
         db,
         user.id,
         title=title,

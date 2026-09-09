@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi import HTTPException
 
-from app.api.dashboard import _apply_stage_update
+from app.services.leads_board import apply_stage_update as _apply_stage_update
 from app.models import Lead
 from app.utils.lead_intelligence import lead_card
 

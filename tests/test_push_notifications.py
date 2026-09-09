@@ -47,7 +47,7 @@ def test_founder_creating_a_lead_pushes_the_auto_assigned_telecaller(client, db_
     founder_headers = {"Authorization": f"Bearer {founder['access_token']}"}
     telecaller, _ = _add_telecaller(db_session, org_id)
 
-    with patch("app.api.calls.send_push_to_user") as mock_push:
+    with patch("app.services.leads_intel.send_push_to_user") as mock_push:
         res = client.post(
             "/api/leads",
             json={"name": "Neha Gupta", "phone": "9000000001"},
@@ -63,7 +63,7 @@ def test_telecaller_creating_their_own_lead_does_not_push_to_themselves(client, 
     org_id = founder["user"]["org_id"]
     _telecaller, tc_headers = _add_telecaller(db_session, org_id)
 
-    with patch("app.api.calls.send_push_to_user") as mock_push:
+    with patch("app.services.leads_intel.send_push_to_user") as mock_push:
         res = client.post(
             "/api/leads",
             json={"name": "Rahul Verma", "phone": "9000000002"},
@@ -89,7 +89,7 @@ def test_reassigning_a_lead_pushes_the_new_owner(client, db_session):
     assigned_to = db_session.query(Lead).filter(Lead.id == lead_id).one().assigned_to
     new_owner = tc_b if assigned_to != tc_b.id else tc_a
 
-    with patch("app.api.dashboard.send_push_to_user") as mock_push:
+    with patch("app.api.leads_board.send_push_to_user") as mock_push:
         res = client.patch(
             f"/api/leads/{lead_id}/details",
             json={"assigned_to": new_owner.id},
@@ -110,7 +110,7 @@ def test_founder_moving_a_leads_stage_pushes_its_owner(client, db_session):
     lead_id = client.get("/api/leads/board", headers=founder_headers).json()["leads"][0]["id"]
     # Auto-assignment already put it on `tc` (the only telecaller in the org).
 
-    with patch("app.api.dashboard.send_push_to_user") as mock_push:
+    with patch("app.api.leads_board.send_push_to_user") as mock_push:
         res = client.patch(
             f"/api/leads/{lead_id}/stage",
             json={"stage": "Assigned"},
@@ -132,7 +132,7 @@ def test_telecaller_moving_their_own_leads_stage_does_not_push(client, db_sessio
     client.post("/api/leads", json={"name": "Meera Joshi", "phone": "9000000005"}, headers=tc_headers)
     contact_key = client.get("/api/leads/board", headers=founder_headers).json()["leads"][0]["phone"]
 
-    with patch("app.api.dashboard.send_push_to_user") as mock_push:
+    with patch("app.api.leads_board.send_push_to_user") as mock_push:
         res = client.patch(
             f"/api/leads/by-contact/{contact_key}/stage",
             json={"stage": "Assigned"},

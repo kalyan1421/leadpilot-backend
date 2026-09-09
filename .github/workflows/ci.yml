@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: leadpilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Minimum the Settings validators (app/config.py) need to let the app
+      # import. The provider keys are placeholders: tests/conftest.py blocks
+      # every live Sarvam/Gemini call, so they are never sent anywhere.
+      ALLOW_INSECURE_JWT_SECRET: "true"
+      REASONING_PROVIDER: gemini
+      GEMINI_API_KEYS: ci-dummy
+      SARVAM_API_KEYS: ci-dummy
+      STORAGE_MODE: local
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      # Rule selection lives in [tool.ruff] in pyproject.toml — syntax errors
+      # and undefined names only, until the wider backlog is cleaned up.
+      - name: Lint
+        run: ruff check app tests
+
+      - name: Migration chain is linear (exactly one head)
+        run: |
+          heads="$(alembic heads | grep -c '(head)')"
+          echo "heads: $heads"
+          test "$heads" -eq 1
+
+      # What production actually does on a deploy: the tables already exist
+      # (historically from create_all), alembic_version points at the previous
+      # head, and `alembic upgrade head` applies only what is new. Reproduce
+      # that shape rather than upgrading from an empty database — the chain
+      # cannot be replayed from nothing: revision 001 ALTERs a table only
+      # create_all ever created, 002 reflects tables that no longer exist, and
+      # the legacy revisions up to x7q8r9s0t1u2 are not idempotent against a
+      # create_all'd schema (measured 2026-09-08). y8r9s0t1u2v3 is the last
+      # such revision, so every revision after it — including any new one in
+      # the PR under test — runs here for real, against Postgres.
+      #
+      # TODO(phase-4): squash 001..x7q8r9s0t1u2 into one baseline revision so
+      # this step becomes a plain `alembic upgrade head` on an empty database.
+      - name: Migrations apply on Postgres
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/leadpilot
+        run: |
+          python -c "from app.database import engine; from app.models import Base; Base.metadata.create_all(engine)"
+          alembic stamp y8r9s0t1u2v3
+          alembic upgrade head
+          alembic current
+
+      # tests/conftest.py builds an isolated in-memory SQLite schema per test
+      # and overrides the session factory, so DATABASE_URL is deliberately NOT
+      # pointed at the service here: a test that leaked past the override
+      # would fail against the unreachable default URL instead of silently
+      # passing against CI's Postgres.
+      # TODO(phase-4): run the suite against Postgres once conftest can take
+      # its engine URL from the environment.
+      # `python -m` (not the bare `pytest` script) so the repo root is on
+      # sys.path and `import app` resolves; there is no package install step.
+      - name: Tests
+        run: python -m pytest -q

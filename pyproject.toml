@@ -71,3 +71,11 @@ target-version = ['py39']
 [tool.isort]
 profile = "black"
 line_length = 88
+
+[tool.ruff]
+# Lint gate for CI (.github/workflows/ci.yml). Deliberately narrow: only
+# syntax errors, undefined names and broken f-strings/comparisons — the
+# things that are always bugs. The default rule set reports ~1,100 findings
+# in this codebase today (unused imports, line length, ...); widening the
+# selection is a separate cleanup so CI can be green from day one.
+lint.select = ["E9", "F63", "F7", "F82"]

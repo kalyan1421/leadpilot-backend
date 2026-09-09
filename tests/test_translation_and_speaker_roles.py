@@ -208,7 +208,7 @@ def test_role_classification_prefers_the_provider_that_can_answer(monkeypatch):
     monkeypatch.setattr(sarvam.settings, "gemini_api_keys", "key-1")
     monkeypatch.setattr(sarvam.settings, "reasoning_provider", "sarvam")
 
-    def fake_gemini(messages, *, schema, tool_name, max_tokens):
+    def fake_gemini(messages, *, schema, tool_name, max_tokens, **kw):
         return {"agent_speaker": "SPEAKER_2"}
 
     def unexpected_sarvam(*args, **kwargs):
@@ -233,7 +233,7 @@ def test_role_classification_still_works_with_no_gemini_configured(monkeypatch):
 
 
 def test_role_classification_falls_back_to_sarvam_when_gemini_errors(monkeypatch):
-    def broken_gemini(messages, *, schema, tool_name, max_tokens):
+    def broken_gemini(messages, *, schema, tool_name, max_tokens, **kw):
         raise RuntimeError("No GEMINI_API_KEYS configured in .env")
 
     monkeypatch.setattr(sarvam.settings, "gemini_api_keys", "key-1")

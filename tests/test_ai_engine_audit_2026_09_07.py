@@ -17,6 +17,7 @@ from app.utils.lead_analyzer import (
 )
 from app.utils.lead_intelligence import _has_buy_signal, sentiment_timeline
 from app.utils.transcription import settings as transcription_settings
+import time
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +292,7 @@ def test_unreliable_roles_warn_the_model_and_the_user(monkeypatch):
             "overall_tone": "neutral", "is_relevant": True, "relevance_reason": "",
         }
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", capture)
+    monkeypatch.setattr(sarvam, "sarvam_extract", capture)
     transcript = {
         "role_mapping": "first_speaker_fallback_v1",
         "turns": [{"role": "AGENT", "content": "a", "speaker_id": "0"},
@@ -322,7 +323,7 @@ def test_a_clean_transcript_gets_no_speaker_warning(monkeypatch):
             "overall_tone": "neutral", "is_relevant": True, "relevance_reason": "",
         }
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", capture)
+    monkeypatch.setattr(sarvam, "sarvam_extract", capture)
     transcript = {
         "role_mapping": "semantic_v1",
         "turns": [{"role": "AGENT", "content": "a", "speaker_id": "0"},
@@ -395,8 +396,8 @@ def test_truncation_at_the_ceiling_stops_instead_of_retrying_identically(monkeyp
         raise SarvamTruncatedError("truncated", max_tokens=max_tokens,
                                    completion_tokens=max_tokens)
 
-    monkeypatch.setattr(lead_analyzer, "sarvam_extract", always_truncates)
-    monkeypatch.setattr(lead_analyzer.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(sarvam, "sarvam_extract", always_truncates)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
 
     try:
         LeadAnalyzer()._call([{"role": "user", "content": "hi"}],

@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_role
+from app.api.auth import require_permission
 from app.api.calls import LeadCreateStatus, _create_lead_row, _pick_telecaller_for_assignment
 from app.database import get_db
 from app.models import User
@@ -184,15 +184,15 @@ def _dedupe_columns(header: List[str]) -> List[str]:
 
 
 @router.post("/parse", status_code=status.HTTP_200_OK)
-async def parse_import_file(
+def parse_import_file(
     file: UploadFile = File(...),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("leads:import")),
     db: Session = Depends(get_db),
 ):
     """Read an uploaded .csv/.tsv/.xlsx and return its columns, its rows, and a
     guess at which column holds what. No leads are created."""
     filename = (file.filename or "").lower()
-    raw = await file.read()
+    raw = file.file.read()  # sync handler: read the spooled upload directly
     if not raw:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="That file is empty.")
     if len(raw) > MAX_FILE_BYTES:
@@ -302,9 +302,9 @@ def _validate_rows(
 
 
 @router.post("/validate", status_code=status.HTTP_200_OK)
-async def validate_import_rows(
+def validate_import_rows(
     body: Dict[str, Any],
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("leads:import")),
     db: Session = Depends(get_db),
 ):
     """Classify rows as ok / duplicate / invalid. Called on upload and again
@@ -336,9 +336,9 @@ async def validate_import_rows(
 
 
 @router.post("/commit", status_code=status.HTTP_200_OK)
-async def commit_import(
+def commit_import(
     body: Dict[str, Any],
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("leads:import")),
     db: Session = Depends(get_db),
 ):
     """Create the approved rows.
@@ -443,12 +443,9 @@ async def commit_import(
     )
 
     for user_id, count in notify_counts.items():
-        # Blocking Firebase round-trip — off the event loop, same as every
-        # other push in this codebase.
-        import asyncio
-
-        await asyncio.to_thread(
-            send_push_to_user,
+        # Blocking Firebase round-trip; this handler is sync, so it holds a
+        # threadpool thread rather than the event loop.
+        send_push_to_user(
             db, user_id,
             title="New leads assigned",
             body=f"{count} new {'lead has' if count == 1 else 'leads have'} been assigned to you",
@@ -465,8 +462,8 @@ async def commit_import(
 
 
 @router.get("/telecallers", status_code=status.HTTP_200_OK)
-async def import_assignable_telecallers(
-    current_user: User = Depends(require_role("founder", "admin")),
+def import_assignable_telecallers(
+    current_user: User = Depends(require_permission("leads:import")),
     db: Session = Depends(get_db),
 ):
     """Who the review grid can assign rows to, plus who round-robin would pick

@@ -1,15 +1,19 @@
 """Main FastAPI application for Voice Summary."""
 
 import logging
+import uuid
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import text
 
+import app.database as app_database
 from app.ratelimit import limiter
+from app.api.admin_ai import router as admin_ai_router  # Phase 6: founder-facing AI cost/drift page
 from app.api.attendance import router as attendance_router
 from app.api.auth import router as auth_router
 from app.api.call_log import router as call_log_router
@@ -22,20 +26,58 @@ from app.api.lead_import import router as lead_import_router
 from app.api.team import router as team_router
 from app.api.telemetry import router as telemetry_router
 from app.config import settings
-from app.database import engine
-from app.models import Base
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+REQUEST_ID_HEADER = "X-Request-ID"
+
+
+def _init_sentry() -> None:
+    """Report unhandled exceptions to Sentry when SENTRY_DSN is set.
+
+    Unset DSN -> nothing happens, so local/dev/test boots are unaffected. The
+    import is lazy and tolerated-missing so an image built without the
+    `sentry-sdk` extra still starts (it just logs that reporting is off).
+    sentry-sdk auto-enables its FastAPI/Starlette integrations when those
+    packages are importable, so no explicit integration list is needed.
+    """
+    if not settings.sentry_dsn:
+        return
+    try:
+        import sentry_sdk
+    except ImportError:
+        logger.warning("SENTRY_DSN is set but sentry-sdk is not installed; errors will not be reported")
+        return
+    sentry_sdk.init(
+        dsn=settings.sentry_dsn,
+        environment=settings.sentry_environment or "production",
+        traces_sample_rate=0.05,
+        # Transcripts, phone numbers and names flow through request bodies;
+        # never ship those to a third party by default.
+        send_default_pii=False,
+    )
+    logger.info("Sentry error reporting enabled")
+
+
+def _api_docs_kwargs(debug: bool) -> dict:
+    """OpenAPI/Swagger/ReDoc are exposed only in debug. In production they
+    hand an attacker the full route map for free; the frontends and mobile
+    app don't read them at runtime."""
+    if debug:
+        return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+    return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+
+
+_init_sentry()
 
 # Create FastAPI app
 app = FastAPI(
     title="Voice Summary API",
     description="API for managing audio call information with transcripts and S3 audio files",
     version="0.1.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    **_api_docs_kwargs(settings.debug),
 )
 
 # Rate limiting (slowapi): per-route @limiter.limit(...) decorators (see
@@ -58,6 +100,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _usable_request_id(candidate: str | None) -> str | None:
+    """Accept a caller-supplied id only if it is safe to echo back verbatim:
+    short and free of control characters (a newline in a header value would
+    make the response unsendable and turn a harmless header into a 500)."""
+    if candidate and len(candidate) <= 128 and candidate.isprintable():
+        return candidate
+    return None
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    """Tag every request with an id so a user-reported failure can be matched
+    to a log line. Honour an upstream X-Request-ID (Render's edge sets one)
+    so the id is the same in their logs and ours; otherwise mint a uuid4."""
+    request_id = _usable_request_id(request.headers.get(REQUEST_ID_HEADER)) or uuid.uuid4().hex
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers[REQUEST_ID_HEADER] = request_id
+    return response
+
 
 # Include API routers.
 # calls_router/intel_router MUST come before dashboard_router: both mount
@@ -90,20 +154,24 @@ app.include_router(attendance_router)
 app.include_router(follow_ups_router)
 app.include_router(call_log_router)
 app.include_router(telemetry_router)
+app.include_router(admin_ai_router)  # /api/admin/ai/* — own prefix, no overlap with the routers above
 
 
 @app.on_event("startup")
 async def startup_event():
-    """Initialize application on startup."""
-    logger.info("Starting Voice Summary API...")
+    """Initialize application on startup.
 
-    # Create database tables
-    try:
-        Base.metadata.create_all(bind=engine)
-        logger.info("Database tables created successfully")
-    except Exception as e:
-        logger.error(f"Failed to create database tables: {e}")
-        raise
+    The schema is NOT touched here. Alembic is the sole owner of the schema and
+    runs before uvicorn in the container start command (see Dockerfile). This
+    handler used to call `Base.metadata.create_all()`, and that pairing caused
+    the 2026-09-07 outage documented in Dockerfile:29-42: create_all created
+    tables the pending migration also wanted to create, so alembic refused to
+    run, while the column that migration would have added never appeared and
+    every lead query 500'd for ~50 minutes. With create_all gone, a database
+    that is missing a table is a deploy that failed its migration step — loud,
+    and recoverable — rather than one that half-built itself at boot.
+    """
+    logger.info("Starting Voice Summary API...")
 
     # Durable pipeline recovery: re-dispatch any call left mid-flight by a crash/restart.
     try:
@@ -127,15 +195,31 @@ async def root():
     return {
         "message": "Voice Summary API",
         "version": "0.1.0",
-        "docs": "/docs",
+        "docs": app.docs_url,
         "health": "/health",
     }
 
 
 @app.get("/health")
-async def health_check():
-    """Health check endpoint."""
-    return {"status": "healthy", "service": "Voice Summary API"}
+def health_check():
+    """Liveness + DB reachability. 200 only when a `SELECT 1` round-trips.
+
+    Deliberately a plain `def`: the DB driver is synchronous, so FastAPI runs
+    this in its threadpool instead of blocking the event loop while the probe
+    waits on a dead connection. The session factory is looked up on the module
+    at call time (not imported by name) so tests can swap it.
+
+    Any failure — connection refused, pool exhausted, a raising factory — must
+    become a 503, never a 500 traceback: the orchestrator's health probe is the
+    one caller that has to get a well-formed answer while the system is broken.
+    """
+    try:
+        with app_database.SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+    except Exception as e:  # noqa: BLE001 — see docstring; logged, not swallowed
+        logger.error(f"Health check: database unreachable: {e}")
+        return JSONResponse(status_code=503, content={"status": "degraded", "db": "unreachable"})
+    return {"status": "ok", "db": "ok"}
 
 
 @app.exception_handler(RequestValidationError)
@@ -168,14 +252,28 @@ async def validation_exception_handler(request, exc: RequestValidationError):
 
 
 @app.exception_handler(Exception)
-async def global_exception_handler(request, exc):
+async def global_exception_handler(request: Request, exc):
     """Global exception handler. Log the method+path and full traceback so a 500
-    is diagnosable from the server log (the client still gets a generic message)."""
+    is diagnosable from the server log (the client still gets a generic message).
+
+    The request id goes in the body as well as the header: this handler runs in
+    Starlette's outermost ServerErrorMiddleware, i.e. outside
+    request_id_middleware, so the header is set here by hand — and a user can
+    quote the id from an error dialog far more easily than from a header."""
+    # `request.state` is backed by the ASGI scope, which is shared with the
+    # middleware — the id set there is visible here. It can only be absent if
+    # the failure happened before the middleware ran.
+    request_id = getattr(request.state, "request_id", None)
     logger.error(
-        f"Unhandled exception on {request.method} {request.url.path}: {exc}",
+        f"Unhandled exception on {request.method} {request.url.path} [request_id={request_id}]: {exc}",
         exc_info=True,
     )
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    headers = {REQUEST_ID_HEADER: request_id} if request_id else None
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "request_id": request_id},
+        headers=headers,
+    )
 
 
 if __name__ == "__main__":

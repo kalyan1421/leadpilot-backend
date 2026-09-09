@@ -22,11 +22,10 @@ BackgroundTasks are awaited as part of the response send, so by the time
 `client.post(...)` returns, _process_uploaded_recording has already run to
 completion (single-threaded, synchronous from the test's point of view).
 
-Storage: the upload endpoint's local-storage manager is a process-wide
-singleton (app.utils.local_storage.local_storage_manager) whose storage_path
-defaults to the real repo's ./local_storage directory — redirected to a
-pytest tmp_path for every test here so nothing is written into the real
-project tree.
+Storage: the local backend (app.storage.backend_for_scheme("local")) is a
+process-wide singleton whose storage_path defaults to the real repo's
+./local_storage directory — redirected to a pytest tmp_path for every test
+here so nothing is written into the real project tree.
 """
 
 import io
@@ -36,7 +35,8 @@ from unittest.mock import patch
 import app.utils.lead_analyzer as lead_analyzer
 import app.utils.sarvam as sarvam
 from app.models import AudioCall, LeadAnalysis, ProcessingJob
-from app.utils.local_storage import local_storage_manager
+from app.services import pipeline
+from app.storage import backend_for_scheme
 
 
 def _register_founder(client, email="founder@example.com", org_name="Acme"):
@@ -132,9 +132,9 @@ def _canned_sarvam_extract(messages, *, schema, tool_name, model=None, max_token
 
 
 def _redirect_local_storage(monkeypatch, tmp_path):
-    """Point the process-wide local storage singleton at a throwaway tmp dir
+    """Point the process-wide local storage backend at a throwaway tmp dir
     for the duration of one test, instead of the real repo's ./local_storage."""
-    monkeypatch.setattr(local_storage_manager, "storage_path", str(tmp_path))
+    monkeypatch.setattr(backend_for_scheme("local"), "storage_path", str(tmp_path))
     os.makedirs(str(tmp_path), exist_ok=True)
 
 
@@ -144,7 +144,7 @@ def test_upload_pipeline_completes_end_to_end_and_scores(client, db_session, mon
     token = founder["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract):
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract):
         res = _upload(client, token)
 
     assert res.status_code == 202, res.text
@@ -190,7 +190,7 @@ def test_transient_stt_failure_retries_and_succeeds(client, db_session, monkeypa
         return dict(_GOOD_TRANSCRIPT)
 
     with patch.object(sarvam, "transcribe_file", side_effect=_flaky_transcribe_file), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload(client, token, content=b"ID3flaky bytes", phone="+919876500002")
 
@@ -226,7 +226,7 @@ def test_empty_transcript_skips_analysis_entirely(client, db_session, monkeypatc
         return _canned_sarvam_extract(*args, **kwargs)
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(empty_result)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_tracking_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_tracking_extract), \
          patch("time.sleep", return_value=None):
         res = _upload(client, token, content=b"ID3silent recording", phone="+919876500003")
 
@@ -266,7 +266,7 @@ def test_upload_persists_capture_source(client, db_session, monkeypatch, tmp_pat
     token = _register_founder(client)["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload_with_source(
             client, token, "auto_detected_realtime",
@@ -283,7 +283,7 @@ def test_upload_without_capture_source_stores_null(client, db_session, monkeypat
     token = _register_founder(client)["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload_with_source(client, token, None, phone="+919876500011", content=b"ID3legacy client call")
 
@@ -299,7 +299,7 @@ def test_unknown_capture_source_is_stored_as_null_not_rejected(client, db_sessio
     token = _register_founder(client)["access_token"]
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload_with_source(
             client, token, "something_new", phone="+919876500012", content=b"ID3unknown source call",
@@ -319,7 +319,6 @@ def test_recovery_caps_concurrent_pipeline_dispatches(db_session, monkeypatch):
     import threading
     import time as time_module
 
-    import app.api.calls as calls_module
     from app.models import ProcessingJob
 
     concurrent_now = {"n": 0}
@@ -334,11 +333,11 @@ def test_recovery_caps_concurrent_pipeline_dispatches(db_session, monkeypatch):
         with lock:
             concurrent_now["n"] -= 1
 
-    monkeypatch.setattr(calls_module, "_process_uploaded_recording", fake_process)
+    monkeypatch.setattr(pipeline, "run_pipeline", fake_process)
 
     # More stuck jobs than _RECOVERY_MAX_CONCURRENT, so the cap is actually
     # exercised rather than trivially satisfied by having too few jobs.
-    n_jobs = calls_module._RECOVERY_MAX_CONCURRENT + 4
+    n_jobs = pipeline.RECOVERY_MAX_CONCURRENT + 4
     for i in range(n_jobs):
         db_session.add(ProcessingJob(
             id=f"job-{i}", call_id=f"call-recovery-{i}", audio_path=f"/tmp/rec-{i}.mp3",
@@ -346,16 +345,16 @@ def test_recovery_caps_concurrent_pipeline_dispatches(db_session, monkeypatch):
         ))
     db_session.commit()
 
-    recovered = calls_module.recover_stuck_jobs()
+    recovered = pipeline.recover_stuck_jobs()
     assert recovered == n_jobs
 
     # Give the bounded executor's workers time to actually run (and re-run,
     # since the pool is smaller than n_jobs) to completion.
     time_module.sleep(2.0)
 
-    assert peak["n"] <= calls_module._RECOVERY_MAX_CONCURRENT, (
+    assert peak["n"] <= pipeline.RECOVERY_MAX_CONCURRENT, (
         f"peak concurrent dispatches was {peak['n']}, expected <= "
-        f"{calls_module._RECOVERY_MAX_CONCURRENT}"
+        f"{pipeline.RECOVERY_MAX_CONCURRENT}"
     )
     assert peak["n"] > 1, "test is meaningless if nothing ever ran concurrently"
 
@@ -363,25 +362,26 @@ def test_recovery_caps_concurrent_pipeline_dispatches(db_session, monkeypatch):
 def test_supabase_resolution_timeout_fails_gracefully_not_indefinitely(
     db_session, monkeypatch,
 ):
-    """get_audio_file_path (Supabase mode) is a blocking SDK call with no
+    """A remote backend's download (Supabase SDK) is a blocking call with no
     timeout of its own. A hung/slow Storage response must fail the job into a
     retryable state within the configured bound, not block the pipeline
     thread indefinitely."""
     import time as time_module
 
-    import app.api.calls as calls_module
+    import app.storage as storage
     from app.models import ProcessingJob
 
-    monkeypatch.setattr(calls_module, "_SUPABASE_RESOLVE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(pipeline, "RESOLVE_TIMEOUT_SECONDS", 0.05)
 
-    def hangs_forever(_call_id):
-        time_module.sleep(2)  # far longer than the patched 0.05s timeout
-        return "/tmp/should-never-be-reached.mp3"
+    class _HungSupabase:
+        scheme = "supabase"
+        is_remote = True
 
-    class _HungManager:
-        get_audio_file_path = staticmethod(hangs_forever)
+        def resolve_to_path(self, url):
+            time_module.sleep(2)  # far longer than the patched 0.05s timeout
+            return "/tmp/should-never-be-reached.mp3"
 
-    monkeypatch.setattr("app.utils.s3.get_storage_manager", lambda: _HungManager())
+    monkeypatch.setitem(storage._backends, "supabase", _HungSupabase())
 
     call_id = "call_supabase_timeout_0001"
     db_session.add(AudioCall(
@@ -391,9 +391,7 @@ def test_supabase_resolution_timeout_fails_gracefully_not_indefinitely(
     db_session.commit()
 
     started = time_module.monotonic()
-    calls_module._process_uploaded_recording(
-        call_id, "supabase://calls/call_supabase_timeout_0001/audio.mp3",
-    )
+    pipeline.run_pipeline(call_id, "supabase://calls/call_supabase_timeout_0001/audio.mp3")
     elapsed = time_module.monotonic() - started
 
     assert elapsed < 1.5, (
@@ -445,7 +443,7 @@ def test_a_genuinely_valid_wav_recording_is_accepted(client, db_session, monkeyp
     wav_bytes = b"RIFF" + b"\x00\x00\x00\x00" + b"WAVE" + b"fake pcm data follows"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         res = _upload(client, token, content=wav_bytes, filename="call.wav", phone="+919876500024")
 
@@ -462,7 +460,7 @@ def test_duplicate_upload_reflects_the_original_calls_actual_status(client, db_s
     same_bytes = b"ID3already finished recording"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         first = _upload(client, token, content=same_bytes, phone="+919876500025")
     assert first.status_code == 202, first.text
@@ -487,7 +485,7 @@ def test_duplicate_upload_sequential_returns_same_call_id(client, db_session, mo
     same_bytes = b"ID3identical recording bytes"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         first = _upload(client, token, content=same_bytes, phone="+919876500020")
         assert first.status_code == 202, first.text
@@ -518,7 +516,7 @@ def test_duplicate_upload_race_falls_back_to_db_constraint(client, db_session, m
     same_bytes = b"ID3raced recording bytes"
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None):
         first = _upload(client, token, content=same_bytes, phone="+919876500021")
     assert first.status_code == 202, first.text
@@ -543,7 +541,7 @@ def test_duplicate_upload_race_falls_back_to_db_constraint(client, db_session, m
         return original_first(self)
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
-         patch.object(lead_analyzer, "sarvam_extract", side_effect=_canned_sarvam_extract), \
+         patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract), \
          patch("time.sleep", return_value=None), \
          patch.object(Query, "first", _blind_to_existing_hash):
         second = _upload(client, token, content=same_bytes, phone="+919876500021")

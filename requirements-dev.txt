@@ -1,3 +1,4 @@
 # Dev/test-only dependencies — not needed to run the app itself.
 -r requirements.txt
 pytest>=8.0.0
+ruff>=0.5.0

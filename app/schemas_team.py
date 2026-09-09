@@ -5,7 +5,7 @@ from typing import Optional
 
 from pydantic import BaseModel, EmailStr, Field
 
-from app.schemas_auth import Password
+from app.schemas_auth import Password, Role
 
 
 class TeamMemberResponse(BaseModel):
@@ -13,6 +13,8 @@ class TeamMemberResponse(BaseModel):
     name: str
     email: str
     phone: Optional[str] = None
+    # `str` on the way OUT (see UserResponse.role for why a stored value
+    # outside the enum must render, not 500).
     role: str
     status: str  # "Active" / "Inactive", derived from User.is_active
     calls: int
@@ -27,7 +29,8 @@ class TeamMemberResponse(BaseModel):
 class InviteMemberRequest(BaseModel):
     email: EmailStr
     name: str = Field(min_length=1, max_length=255)
-    role: str
+    # Typed as the enum so an unknown role is a 422 at the edge (docs/AUTH.md).
+    role: Role
     phone: Optional[str] = Field(None, max_length=20)
 
 
@@ -46,7 +49,7 @@ class UpdateMemberRequest(BaseModel):
     changing it changes how they sign in — the UI warns about that.
     """
 
-    role: Optional[str] = None
+    role: Optional[Role] = None
     is_active: Optional[bool] = None
     name: Optional[str] = Field(None, min_length=1, max_length=255)
     email: Optional[EmailStr] = None

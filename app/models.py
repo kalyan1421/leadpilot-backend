@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -126,6 +127,7 @@ class AudioCall(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
     transcript = Column(JSON, nullable=False)
+    transcript_en = Column(JSON, nullable=True)  # once-persisted English translation ({turns:[...+content_translated], ...}); see app/utils/translation.py
     audio_file_url = Column(Text, nullable=False)
     processed_data = Column(JSON, nullable=True)
     # SHA-256 of the uploaded audio bytes — lets /upload detect a retry/double-tap
@@ -138,6 +140,16 @@ class AudioCall(Base):
     # number), or "manual_upload". Nullable: rows predating auto-detection have
     # no honest value to backfill, and a client that omits it still uploads fine.
     capture_source = Column(String(32), nullable=True, index=True)
+    # The lead this call belongs to. Set on upload; older rows backfilled by
+    # migration cc2v3w4x5y6z using the same call_id regex the read sites still
+    # use (`contact_key_from_call_id`). Until every reader switches to this FK,
+    # two different leads with the same name-slug share one contact_key — and
+    # therefore one memory. String, not Integer: leads.id is a uuid string.
+    # SET NULL, not CASCADE: a permanently deleted lead must not take its
+    # calls, transcripts and analyses with it.
+    lead_id = Column(
+        String(255), ForeignKey("leads.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -157,6 +169,11 @@ class AudioCall(Base):
     # treating each NULL as distinct, same as the app-level check today.
     __table_args__ = (
         UniqueConstraint("org_id", "content_hash", name="uq_audio_calls_org_content_hash"),
+        # Every list/aggregate in the founder dashboard is "this org, by date"
+        # or "this org, this lead"; the single-column ix_audio_calls_org_id
+        # leaves the second half as a sort/filter over the whole org.
+        Index("ix_audio_calls_org_created_at", "org_id", "created_at"),
+        Index("ix_audio_calls_org_lead_id", "org_id", "lead_id"),
     )
 
     # Relationships
@@ -234,8 +251,45 @@ class LeadAnalysis(Base):
     status = Column(String(20), default="pending", index=True)   # pending / processing / completed / not_relevant / failed
     error = Column(Text, nullable=True)
 
+    # Typed projection of the JSON blobs above (Phase 4, migration hh7a8b9c0d1e)
+    # so every dashboard aggregate can be a SQL aggregate over
+    # `WHERE org_id = ? AND status = 'completed'`. Derived by
+    # app.services.analysis.columns_from_payload and written alongside the
+    # blobs on every persist; backfilled from the blobs once by the migration.
+    # ALL of these are NULL on a failed analysis — a failure carries no score.
+    from sqlalchemy import Numeric as _Numeric  # local: the class body is this phase's only edit here  # noqa: E402
+
+    verdict = Column(String(20), nullable=True, index=True)          # = lead_verdict
+    bant_total = Column(Integer, nullable=True)                      # = round(bant_score)
+    budget_score = Column(Integer, nullable=True)                    # bant_breakdown.<axis>.score
+    authority_score = Column(Integer, nullable=True)
+    need_score = Column(Integer, nullable=True)
+    timeline_score = Column(Integer, nullable=True)
+    agent_total = Column(Integer, nullable=True)                     # agent_debrief.total_score
+    opening_score = Column(Integer, nullable=True)                   # agent_debrief.<dim>_score
+    discovery_score = Column(Integer, nullable=True)
+    pitch_score = Column(Integer, nullable=True)
+    objection_handling_score = Column(Integer, nullable=True)
+    closing_score = Column(Integer, nullable=True)
+    punctuality_score = Column(Integer, nullable=True)
+    sentiment_mean = Column(Float, nullable=True)                    # mean of sentiment_arc[].score
+    # Attribution, from the llm_generations ledger rows of the run that
+    # produced this analysis (None when the ledger is off).
+    model = Column(String(80), nullable=True)
+    provider = Column(String(20), nullable=True)
+    prompt_version = Column(String(20), nullable=True)
+    rubric_version = Column(String(20), nullable=True)
+    prompt_tokens = Column(Integer, nullable=True)
+    completion_tokens = Column(Integer, nullable=True)
+    cost_inr = Column(_Numeric(10, 4), nullable=True)
+    latency_ms = Column(Integer, nullable=True)
+    del _Numeric  # not a mapped attribute
+
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    # The dashboard aggregates read "this org's completed analyses".
+    __table_args__ = (Index("ix_lead_analysis_org_status", "org_id", "status"),)
 
     call = relationship("AudioCall", back_populates="lead_analysis")
 
@@ -323,7 +377,11 @@ class Lead(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
-    __table_args__ = (UniqueConstraint("org_id", "contact_key", name="uq_leads_org_contact_key"),)
+    __table_args__ = (
+        UniqueConstraint("org_id", "contact_key", name="uq_leads_org_contact_key"),
+        Index("ix_leads_org_pipeline_stage", "org_id", "pipeline_stage"),
+        Index("ix_leads_org_assigned_to", "org_id", "assigned_to"),
+    )
 
     def __repr__(self):
         return f"<Lead(contact_key='{self.contact_key}', name='{self.name}', status='{self.status}')>"
@@ -420,6 +478,8 @@ class FollowUp(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
+    __table_args__ = (Index("ix_follow_ups_org_due_at", "org_id", "due_at"),)
+
     def __repr__(self):
         return f"<FollowUp(id='{self.id}', due_at='{self.due_at}')>"
 
@@ -462,6 +522,7 @@ class CallLog(Base):
         UniqueConstraint(
             "telecaller_id", "device_call_id", name="uq_call_logs_telecaller_device_call"
         ),
+        Index("ix_call_logs_org_telecaller_called_at", "org_id", "telecaller_id", "called_at"),
     )
 
     def __repr__(self):
@@ -701,3 +762,8 @@ class ClientVisitService(Base):
 
     def __repr__(self):
         return f"<ClientVisitService(name='{self.service_name}', visit_id='{self.visit_id}')>"
+
+from app.models_llm import LlmGeneration  # noqa: E402,F401
+
+from app.models_auth import RefreshToken  # noqa: E402,F401
+from app.models_facts import LeadFact  # noqa: E402,F401
