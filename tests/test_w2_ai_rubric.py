@@ -274,3 +274,37 @@ def test_constants_table_lists_every_named_constant():
     assert table["HOT_BANT_MIN"] == 70 and table["BANT_STRENGTH_POINTS"] == {"none": 0, "weak": 8, "explicit": 16}
     for name in table:
         assert name.isupper()
+
+
+# ---------------------------------------------------------------------------
+# Exact boundaries — the off-by-one a band test can't see
+# ---------------------------------------------------------------------------
+
+def test_opening_engagement_window_is_inclusive():
+    """OPENING_WINDOW_TURNS is `<=`, so a question ON turn 4 still counts."""
+    at_the_edge = CallFacts(agent=AgentBehaviours(greeting="personalised",
+                                                  open_questions=[rubric.OPENING_WINDOW_TURNS]))
+    just_past = CallFacts(agent=AgentBehaviours(greeting="personalised",
+                                                open_questions=[rubric.OPENING_WINDOW_TURNS + 1]))
+    assert rubric.score_opening(at_the_edge, _shape()).score == 20
+    assert rubric.score_opening(just_past, _shape()).score == 15
+
+
+def test_dead_air_threshold_is_inclusive():
+    """A silence of exactly PUNCTUALITY_DEAD_AIR_SECONDS is dead air; one
+    second less is not."""
+    gap = rubric.PUNCTUALITY_DEAD_AIR_SECONDS
+    assert rubric.score_punctuality(CallFacts(), _shape(n=2, seconds=[0, gap - 1])).score == 10
+    assert rubric.score_punctuality(CallFacts(), _shape(n=2, seconds=[0, gap])).score == \
+        10 - rubric.PUNCTUALITY_DEAD_AIR_PENALTY
+
+
+def test_drag_penalty_starts_strictly_past_the_limit():
+    """`duration > PUNCTUALITY_DRAG_SECONDS`: a call of exactly 15:00 has not
+    dragged. Both cases also carry one dead-air gap, so the drag penalty is
+    the only difference between them."""
+    limit = rubric.PUNCTUALITY_DRAG_SECONDS
+    one_gap = 10 - rubric.PUNCTUALITY_DEAD_AIR_PENALTY
+    assert rubric.score_punctuality(CallFacts(), _shape(n=2, seconds=[0, limit])).score == one_gap
+    assert rubric.score_punctuality(CallFacts(), _shape(n=2, seconds=[0, limit + 1])).score == \
+        one_gap - rubric.PUNCTUALITY_DRAG_PENALTY

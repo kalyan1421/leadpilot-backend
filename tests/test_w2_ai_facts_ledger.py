@@ -318,3 +318,50 @@ def test_record_analysis_facts_ignores_an_llm_mode_or_failed_analysis(db_session
     assert facts_ledger.record_analysis_facts(db_session, call, {"lead_verdict": "Cold"}) == []
     assert facts_ledger.record_analysis_facts(db_session, call, None) == []
     assert facts_ledger.record_analysis_facts(db_session, call, {"facts": "not a dict"}) == []
+
+
+def test_a_facts_mode_analysis_flows_straight_into_the_ledger(db_session, monkeypatch):
+    """The seam Phase 5 exists for: analyze_call (facts mode) → the `facts`
+    key → ledger rows with call + turn provenance, no hand-shaping in
+    between."""
+    from app.utils.lead_analyzer import analyze_call
+
+    payload = {
+        "budget": {"discussed": True, "value": "2 lakh", "evidence_turn": 2, "strength": "explicit"},
+        "need": {"discussed": True, "value": "hair transplant", "evidence_turn": 2, "strength": "explicit"},
+        "agent": {"open_questions": [1], "greeting": "personalised"},
+        "commitments": [{"text": "will visit Saturday", "by": "prospect", "turn": 4}],
+        "objections": [{"text": "too costly", "turn": 3, "category": "price"}],
+        "narrative": {"headline": "Interested", "location": "Hyderabad"},
+    }
+
+    def stub(_messages, *, schema, tool_name, **kw):
+        if tool_name == "extract":
+            return dict(payload)
+        if tool_name == "record_sentiment":
+            return {"turns": [{"turn": t, "score": 1, "label": "interested", "intent": "neutral"}
+                              for t in range(1, 5)]}
+        raise AssertionError(f"unexpected tool {tool_name}")
+
+    monkeypatch.setenv("SCORING_MODE", "facts")
+    monkeypatch.setattr(sarvam, "sarvam_extract", stub)
+
+    org = _org(db_session)
+    lead = _lead(db_session, org.id)
+    call = _call(db_session, org.id, "call_seam", lead.id)
+    transcript = {"turns": [{"role": "AGENT" if t % 2 else "USER", "content": f"line {t}",
+                             "timestamp": f"0:{t * 5:02d}"} for t in range(1, 5)]}
+
+    analysis = analyze_call(transcript, None, call_id="call_seam", org_id=org.id)
+    rows = facts_ledger.record_analysis_facts(db_session, call, analysis)
+
+    assert analysis["scoring_mode"] == "facts"
+    assert [(r.category, r.text, r.turn) for r in rows] == [
+        ("budget", "2 lakh", 2),
+        ("need", "hair transplant", 2),
+        ("objection", "price: too costly", 3),
+        ("commitment", "prospect: will visit Saturday", 4),
+        ("preference", "location: Hyderabad", None),
+    ]
+    assert {r.call_id for r in rows} == {"call_seam"}
+    assert {r.status for r in rows} == {"active"}

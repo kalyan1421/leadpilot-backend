@@ -167,6 +167,23 @@ def test_transcript_en_is_returned_from_cache_without_a_provider_call(monkeypatc
     assert len(seen) == 2
 
 
+def test_translate_turns_keeps_the_signature_the_endpoint_calls_it_with():
+    """`GET /calls/{id}/transcript/translate` calls
+    `asyncio.to_thread(translate_turns, turns, source_lang, target)` — three
+    positional arguments, in app/api/calls.py, which this wave does not own.
+    `cached` must therefore stay keyword-only WITH a default, or the endpoint
+    breaks on a call it cannot see."""
+    import inspect
+
+    params = inspect.signature(translate_turns).parameters
+    positional = [name for name, p in params.items()
+                  if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD]
+    assert positional == ["turns", "source_lang", "target_lang"]
+    assert params["target_lang"].default == "en"
+    assert params["cached"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert params["cached"].default is None
+
+
 def _org(db):
     org = Organization(id=str(uuid.uuid4()), name="Clinic", slug=f"clinic-{uuid.uuid4().hex[:8]}")
     db.add(org)
@@ -208,6 +225,21 @@ def test_ensure_transcript_en_persists_once(db_session, monkeypatch):
     db_session.commit()
     ensure_transcript_en(db_session, call)
     assert len(seen) == 3 and call.transcript_en["turn_count"] == 1
+
+
+def test_force_retranslates_the_same_transcript(db_session, monkeypatch):
+    """The escape hatch for a provider fix: same turns, translated again."""
+    seen = []
+    monkeypatch.setattr(sarvam, "sarvam_translate_text", _fake_translate(seen))
+    org = _org(db_session)
+    call = _call(db_session, org.id, "call_force")
+
+    ensure_transcript_en(db_session, call)
+    first_stamp = call.transcript_en["translated_at"]
+    ensure_transcript_en(db_session, call, force=True)
+
+    assert len(seen) == 4, "two Telugu turns, translated twice"
+    assert call.transcript_en["translated_at"] >= first_stamp
 
 
 def test_ensure_transcript_en_with_no_turns_is_a_noop(db_session):
