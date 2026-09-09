@@ -65,7 +65,13 @@ from app.utils.push_notifications import send_push_to_user
 
 logger = logging.getLogger(__name__)
 
-BOARD_DEFAULT_LIMIT = 200
+#: No `limit` means the whole board, which is what the founder web asks for:
+#: it sends no pagination params, renders every lead as a kanban card and has
+#: no "next page" control. Defaulting to a page size here truncated the board
+#: to the OLDEST N leads — silently hiding the newest ones, the only ones a
+#: sales pipeline is really about. Pagination is therefore opt-in: pass
+#: `limit` to get a page, omit it to get everything.
+BOARD_DEFAULT_LIMIT = None
 BOARD_MAX_LIMIT = 500
 
 PushFn = Callable[..., Any]
@@ -264,22 +270,24 @@ def _user_names(db: Session, org_id: str, user_ids: Iterable[Optional[str]]) -> 
     return dict(db.query(User.id, User.name).filter(User.org_id == org_id, User.id.in_(ids)))
 
 
-def _page_total(query, rows: list, *, offset: int, limit: int) -> int:
+def _page_total(query, rows: list, *, offset: int, limit: Optional[int]) -> int:
     """`total` for a page without a COUNT when the page itself proves the
-    end: a short page (or the only page) is the whole set."""
-    if len(rows) < limit and (rows or offset == 0):
+    end: a short page (or the only page) is the whole set. An unbounded read
+    (`limit is None`) always proves it — there is nothing after it."""
+    if limit is None or (len(rows) < limit and (rows or offset == 0)):
         return offset + len(rows)
     return query.order_by(None).count()
 
 
-def board(db: Session, user: User, *, limit: int = BOARD_DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
+def board(db: Session, user: User, *, limit: Optional[int] = BOARD_DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
     org_id = user.org_id
     org = user.organization  # one lazy load; also serves the display-id prefix and alert config
     org_slug = org.slug if org else None
     now = datetime.now(timezone.utc)
 
     query = db.query(Lead).filter(Lead.org_id == org_id).order_by(Lead.created_at.asc(), Lead.id.asc())
-    leads = query.offset(offset).limit(limit).all()
+    page = query.offset(offset)
+    leads = (page.limit(limit) if limit is not None else page).all()
     total = _page_total(query, leads, offset=offset, limit=limit)
 
     money = _money_by_lead(db, org_id, [lead.id for lead in leads])
@@ -340,7 +348,7 @@ def board(db: Session, user: User, *, limit: int = BOARD_DEFAULT_LIMIT, offset: 
     return {"stages": KANBAN_STAGES, "leads": out, "recall_days": recall_days, "total": total}
 
 
-def archived(db: Session, user: User, *, limit: int = BOARD_DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
+def archived(db: Session, user: User, *, limit: Optional[int] = BOARD_DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
     """The archive bin — what `restore_lead` is reachable from."""
     org_id = user.org_id
     org_slug = user.organization.slug if user.organization else None
@@ -350,7 +358,8 @@ def archived(db: Session, user: User, *, limit: int = BOARD_DEFAULT_LIMIT, offse
         .filter(Lead.org_id == org_id, Lead.deleted_at.isnot(None))
         .order_by(Lead.deleted_at.desc(), Lead.id.asc())
     )
-    leads = query.offset(offset).limit(limit).all()
+    page = query.offset(offset)
+    leads = (page.limit(limit) if limit is not None else page).all()
     total = _page_total(query, leads, offset=offset, limit=limit)
     names = _user_names(
         db, org_id,

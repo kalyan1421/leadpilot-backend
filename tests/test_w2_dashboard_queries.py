@@ -427,3 +427,61 @@ def test_an_orgs_alert_thresholds_drive_its_own_leakage_reports(client, db_sessi
     assert body["threshold_days"] == 30
     assert body["leads"] == [], "10 days old is not wasted under a 30-day threshold"
     assert client.get("/api/leads/zombie", headers=headers).json()["threshold_days"] == 45
+
+
+# ---------------------------------------------------------------------------
+# 6. Pagination is opt-in. The board must never silently truncate.
+# ---------------------------------------------------------------------------
+
+def test_the_board_returns_every_lead_when_no_limit_is_asked_for(client, db_session):
+    """The founder web sends no pagination params, renders every lead as a
+    kanban card and has no "next page" control, so a default page size here
+    would hide leads with nothing on screen to say so. Worse, the board is
+    ordered oldest-first: the leads that would vanish are the newest ones, the
+    only ones a sales pipeline is really about.
+    """
+    founder, headers = _founder(client)
+    org_id = _org_id(db_session, founder)
+    for i in range(205):
+        _lead(db_session, org_id, f"96000{i:06d}",
+              created_at=NOW - timedelta(days=300 - i), name=f"Lead {i:03d}")
+
+    body = client.get("/api/leads/board", headers=headers).json()
+
+    assert len(body["leads"]) == 205, "every lead, not a page of them"
+    assert body["total"] == 205
+    # The newest lead is present, which is the failure this test exists for.
+    assert body["leads"][-1]["name"] == "Lead 204"
+
+
+def test_the_board_still_pages_when_a_client_asks(client, db_session):
+    """Opt-in pagination keeps working for a caller that wants it, and `total`
+    reports the whole set rather than the page."""
+    founder, headers = _founder(client)
+    org_id = _org_id(db_session, founder)
+    for i in range(30):
+        _lead(db_session, org_id, f"95000{i:06d}",
+              created_at=NOW - timedelta(days=100 - i), name=f"Lead {i:02d}")
+
+    first = client.get("/api/leads/board?limit=10", headers=headers).json()
+    assert [lead["name"] for lead in first["leads"]] == [f"Lead {i:02d}" for i in range(10)]
+    assert first["total"] == 30
+
+    second = client.get("/api/leads/board?limit=10&offset=10", headers=headers).json()
+    assert [lead["name"] for lead in second["leads"]] == [f"Lead {i:02d}" for i in range(10, 20)]
+    assert second["total"] == 30
+
+    tail = client.get("/api/leads/board?limit=10&offset=25", headers=headers).json()
+    assert len(tail["leads"]) == 5 and tail["total"] == 30
+
+
+def test_the_archive_bin_also_returns_everything_by_default(client, db_session):
+    founder, headers = _founder(client)
+    org_id = _org_id(db_session, founder)
+    for i in range(3):
+        lead = _lead(db_session, org_id, f"94000{i:06d}", name=f"Gone {i}")
+        lead.deleted_at = NOW - timedelta(days=i)
+    db_session.commit()
+
+    body = client.get("/api/leads/archived", headers=headers).json()
+    assert len(body["leads"]) == 3 and body["total"] == 3

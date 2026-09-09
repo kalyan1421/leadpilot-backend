@@ -19,7 +19,7 @@ carries the tenant contextvar into this threadpool (docs/TENANCY.md).
 from __future__ import annotations
 
 import inspect
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
@@ -29,7 +29,7 @@ from app.api.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models import User
 from app.services import leads_board
-from app.services.leads_board import BOARD_DEFAULT_LIMIT, BOARD_MAX_LIMIT
+from app.services.leads_board import BOARD_MAX_LIMIT
 from app.utils.push_notifications import send_push_to_user
 
 router = APIRouter()
@@ -37,14 +37,16 @@ router = APIRouter()
 
 @router.get("/leads/board", status_code=status.HTTP_200_OK)
 def get_leads_board(
-    limit: int = Query(BOARD_DEFAULT_LIMIT, ge=1, le=BOARD_MAX_LIMIT),
+    limit: Optional[int] = Query(None, ge=1, le=BOARD_MAX_LIMIT),
     offset: int = Query(0, ge=0),
     current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ):
-    """The kanban board. Paginated (`limit`/`offset`, oldest first) with a
-    `total`; the default page is large enough that the founder web's single
-    fetch keeps working unchanged."""
+    """The kanban board, oldest first, with a `total`.
+
+    Pagination is opt-in: omit `limit` and you get every lead, which is what
+    the founder web asks for. A default page size here would truncate the
+    board to the oldest N and silently hide the newest leads."""
     return leads_board.board(db, current_user, limit=limit, offset=offset)
 
 
@@ -93,13 +95,15 @@ def set_lead_client_by_contact(
 
 @router.get("/leads/archived", status_code=status.HTTP_200_OK)
 def list_archived_leads(
-    limit: int = Query(BOARD_DEFAULT_LIMIT, ge=1, le=BOARD_MAX_LIMIT),
+    limit: Optional[int] = Query(None, ge=1, le=BOARD_MAX_LIMIT),
     offset: int = Query(0, ge=0),
     current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ):
     """The archive bin — what restore_lead is reachable from. Registered
-    before `/leads/{lead_id}` so "archived" is not swallowed as a lead id."""
+    before `/leads/{lead_id}` so "archived" is not swallowed as a lead id.
+
+    Pagination is opt-in, as on the board: omit `limit` for the whole bin."""
     return leads_board.archived(db, current_user, limit=limit, offset=offset)
 
 
