@@ -203,7 +203,8 @@ def test_phase3_migrations_import_and_chain_onto_the_existing_graph(monkeypatch)
     assert callable(indexes.upgrade) and callable(indexes.downgrade)
 
     heads = set(graph) - {d for d in graph.values() if d}
-    assert heads == {"ff5y6z7a8b9c"}, f"expected a single head, got {heads}"
+    assert len(heads) == 1, f"expected a single head, got {heads}"
+    assert "ff5y6z7a8b9c" in graph, "the phase-3 chain must still be part of the graph"
 
     # The migration's index list and the models' __table_args__ must agree.
     model_indexes = {

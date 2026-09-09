@@ -99,6 +99,22 @@ def _isolate_ai_gateway(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _hermetic_memory_ledger(request, monkeypatch):
+    """Phase 5: `build_memory_bubble` reads the lead's fact ledger through its
+    own short-lived `SessionLocal()` when the caller passes no session — the
+    right thing in production, and a read of the REAL configured database
+    from any test that does not use `db_session` (which is what swaps
+    SessionLocal for the in-memory engine). Tests without `db_session` get
+    the legacy analyses path; tests with it exercise the ledger for real."""
+    if "db_session" in request.fixturenames:
+        return
+    from app.utils import memory_bubble
+
+    monkeypatch.setattr(memory_bubble.MemoryBubbleBuilder, "_ledger_rows",
+                        staticmethod(lambda calls, *, db=None, lead_id=None: []))
+
+
+@pytest.fixture(autouse=True)
 def _disable_rate_limiter():
     """The rate limiter keeps its counters in a process-wide in-memory store
     that the single imported `app` shares across every test. Without this,

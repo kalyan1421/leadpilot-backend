@@ -17,15 +17,24 @@ Design:
 
 The LLM call is small (summaries only, never raw transcripts), so it stays fast
 and cheap even with many calls.
+
+Phase 5: when the lead has rows in the fact ledger (`lead_facts`, written by
+app.ai.facts_ledger after every Stage A extraction) the bubble is built FROM
+THE LEDGER — facts come straight from the rows with their call/turn
+provenance, cumulative BANT and the sentiment trend are computed, and the
+model writes only the narrative (headline, next-call strategy, open
+objections, pending commitments) over the ledger + the last 5 analyses. The
+re-synthesis path above is the fallback for leads with no ledger rows yet.
 """
 
 import logging
 import re
 from typing import Dict, Any, List, Optional
 
-from app.ai import gateway
+from app.ai import facts_ledger, gateway, rubric
 from app.ai.prompts import load_prompt
 from app.config import settings
+from app.utils.lead_intelligence import _avg_sentiment
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +107,34 @@ _MEMORY_SCHEMA = {
     "required": ["facts", "running_verdict", "headline"],
 }
 
+# Ledger-backed path: the model only writes prose; everything numeric comes
+# from the ledger and the stored analyses (see _build_from_ledger).
+_NARRATIVE_PROMPT_FILE = load_prompt("memory_narrative")
+_NARRATIVE_PROMPT = _NARRATIVE_PROMPT_FILE.text
+_NARRATIVE_STAGE = "memory_narrative"
+_NARRATIVE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "headline": {"type": "string"},
+        "next_call_strategy": {"type": "string"},
+        "open_objections": {"type": "array", "items": {"type": "string"}},
+        "pending_commitments": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["headline", "next_call_strategy", "open_objections", "pending_commitments"],
+}
+# How many of the newest analyses the narrative call sees for tone/sequence.
+_NARRATIVE_RECENT_CALLS = 5
+# The Figma card lists facts; the ledger is the full record. Newest N shown.
+_MAX_BUBBLE_FACTS = 12
+# Ledger categories -> the card's colour vocabulary (FACT_CATEGORIES above).
+_LEDGER_TO_CARD_CATEGORY = {
+    "budget": "budget", "authority": "decision_maker", "need": "preference", "timeline": "commitment",
+    "objection": "objection", "commitment": "commitment", "preference": "preference", "other": "personal",
+}
+# Sentiment trend: mean prospect sentiment of the last call vs the calls
+# before it, on the stored -1..1 scale.
+_TREND_DELTA = 0.15
+
 
 class MemoryBubbleBuilder:
     def __init__(self):
@@ -111,13 +148,21 @@ class MemoryBubbleBuilder:
         self.model = gateway.get_provider(self.provider).default_model()
 
     def build(self, contact_key: str, calls: List[Dict[str, Any]], *,
-              org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+              org_id: Optional[str] = None, call_id: Optional[str] = None,
+              db: Any = None, lead_id: Optional[str] = None,
+              facts: Optional[List[Any]] = None) -> Optional[Dict[str, Any]]:
         """
         calls: list (oldest first) of dicts:
           {"call_id", "timestamp", "analysis": <lead_analysis dict>}
         Returns the memory bubble dict, or None if it couldn't be built.
-        `org_id` only labels the ledger row; the newest call's id is the
-        call_id the generation is attributed to.
+        `org_id` / `call_id` label the ledger row (call_id defaults to the
+        newest call's id).
+
+        Ledger lookup: `facts` (LeadFact rows) wins when given; otherwise the
+        lead's active facts are read through `db` (or a short-lived session
+        when none is passed), resolving `lead_id` from the newest call's
+        AudioCall.lead_id when it is not supplied. No rows -> the legacy
+        re-synthesis path below.
 
         Deliberately returns None (not a minimal/empty bubble) on failure —
         this runs after EVERY call analysed for a contact, and every caller
@@ -129,6 +174,11 @@ class MemoryBubbleBuilder:
         """
         if not calls:
             return None
+
+        rows = facts if facts is not None else self._ledger_rows(calls, db=db, lead_id=lead_id)
+        if rows:
+            return self._build_from_ledger(contact_key, calls, rows, org_id=org_id,
+                                           call_id=call_id or calls[-1].get("call_id"))
 
         total_calls = len(calls)
         recent_calls = calls[-_MAX_MEMORY_CALLS:]
@@ -143,7 +193,7 @@ class MemoryBubbleBuilder:
             logger.info(
                 f"Building memory bubble for {contact_key} from {len(recent_calls)}/{total_calls} call(s)"
             )
-            with gateway.generation_context(call_id=calls[-1].get("call_id"), org_id=org_id):
+            with gateway.generation_context(call_id=call_id or calls[-1].get("call_id"), org_id=org_id):
                 data = self._call(calls_block, shown_desc)
             if not data:
                 return None
@@ -153,6 +203,7 @@ class MemoryBubbleBuilder:
             data["last_call_id"] = calls[-1].get("call_id")
             data["last_call_at"] = calls[-1].get("timestamp")
             data["facts"] = self._sanitise_facts(data.get("facts", []), total_calls)
+            data["memory_source"] = "analyses"
             return data
         except Exception as e:
             logger.error(f"Memory bubble build failed for {contact_key}: {e}", exc_info=True)
@@ -172,6 +223,135 @@ class MemoryBubbleBuilder:
         except Exception as e:  # noqa: BLE001 — gateway already retried; report and degrade
             logger.error(f"memory_bubble failed after retries: {e}")
             return None
+
+    # -- ledger-backed path ------------------------------------------------
+
+    @staticmethod
+    def _ledger_rows(calls: List[Dict[str, Any]], *, db: Any = None,
+                     lead_id: Optional[str] = None) -> List[Any]:
+        """Active LeadFact rows for the lead behind these calls, or []. Opens
+        its own short session when the caller has none (the calls.py sites
+        run the build on a worker thread without a session in hand)."""
+        # Resolved at call time: the test suite swaps app.database.SessionLocal
+        # for an in-memory engine per test.
+        import app.database as app_database
+        from app.models import AudioCall
+
+        own = db is None
+        session = app_database.SessionLocal() if own else db
+        try:
+            lead = lead_id
+            if not lead:
+                newest = calls[-1].get("call_id")
+                call = session.query(AudioCall).filter(AudioCall.call_id == newest).first() if newest else None
+                lead = call.lead_id if call else None
+            if not lead:
+                return []
+            rows = facts_ledger.active_facts(session, lead)
+            # Read every column now: a detached row must not lazy-load later.
+            for r in rows:
+                _ = (r.id, r.call_id, r.category, r.text, r.turn, r.confidence, r.created_at)
+            return rows
+        except Exception as e:  # noqa: BLE001 — a ledger read failure degrades to the legacy path
+            logger.warning(f"memory bubble: ledger read failed, using analyses: {str(e)[:120]}")
+            return []
+        finally:
+            if own:
+                session.close()
+
+    def _build_from_ledger(self, contact_key: str, calls: List[Dict[str, Any]], rows: List[Any], *,
+                           org_id: Optional[str], call_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        total_calls = len(calls)
+        index_by_id = {c.get("call_id"): i + 1 for i, c in enumerate(calls)}
+        recent = calls[-_NARRATIVE_RECENT_CALLS:]
+        start_index = total_calls - len(recent) + 1
+        shown_desc = f"most recent {len(recent)}" if total_calls > len(recent) else "every"
+        facts_block = facts_ledger.facts_block(rows, call_index_by_id=index_by_id)
+        calls_block = self._format_calls(recent, start_index=start_index)
+        user = _NARRATIVE_PROMPT.format(facts_block=facts_block, calls_block=calls_block, shown_desc=shown_desc)
+        messages = [{"role": "system", "content": _MEMORY_SYSTEM}, {"role": "user", "content": user}]
+        logger.info(f"Building memory bubble for {contact_key} from {len(rows)} ledger fact(s), "
+                    f"{len(recent)}/{total_calls} call(s)")
+        try:
+            with gateway.generation_context(call_id=call_id, org_id=org_id):
+                narrative = gateway.get_provider(self.provider).generate_structured(
+                    prompt=_NARRATIVE_PROMPT_FILE, schema=_NARRATIVE_SCHEMA, messages=messages,
+                    input_text=user, stage=_NARRATIVE_STAGE, max_output_tokens=_BASE_MAX_TOKENS,
+                    model=self.model,
+                ).parsed
+        except Exception as e:  # noqa: BLE001 — gateway already retried; leave the stored bubble alone
+            logger.error(f"memory narrative failed after retries for {contact_key}: {e}")
+            return None
+        if not narrative:
+            return None
+
+        analyses = [c.get("analysis") or {} for c in calls]
+        bant = self._cumulative_bant(analyses, rows)
+        pending = [str(x) for x in (narrative.get("pending_commitments") or []) if str(x).strip()]
+        latest_verdict = (analyses[-1].get("lead_verdict") or "") if analyses else ""
+        running_verdict = latest_verdict if latest_verdict in ("Hot", "Warm", "Cold", "Junk") else \
+            rubric.derive_verdict(sum(d["score"] for d in bant.values()),
+                                  prospect_commitment=bool(pending), buy_signal=False)
+        return {
+            "contact_key": contact_key,
+            "total_calls": total_calls,
+            "last_call_id": calls[-1].get("call_id"),
+            "last_call_at": calls[-1].get("timestamp"),
+            "facts": self._facts_from_rows(rows, index_by_id, total_calls),
+            "cumulative_bant": bant,
+            "running_verdict": running_verdict,
+            "sentiment_trend": self._sentiment_trend(analyses),
+            "open_objections": [str(x) for x in (narrative.get("open_objections") or []) if str(x).strip()],
+            "pending_commitments": pending,
+            "next_call_strategy": str(narrative.get("next_call_strategy") or "").strip(),
+            "headline": str(narrative.get("headline") or "").strip(),
+            "memory_source": "ledger",
+        }
+
+    @staticmethod
+    def _facts_from_rows(rows: List[Any], index_by_id: Dict[Any, int], total_calls: int) -> List[Dict[str, Any]]:
+        def level(conf: Any) -> str:
+            c = float(conf or 0)
+            return "high" if c >= 0.8 else "medium" if c >= 0.5 else "low"
+        out = [{
+            "category": _LEDGER_TO_CARD_CATEGORY.get(r.category, "personal"),
+            "text": r.text,
+            "call_index": index_by_id.get(r.call_id, total_calls),
+            "confidence": level(r.confidence),
+            "turn": r.turn,
+            "fact_id": r.id,
+        } for r in rows]
+        return out[-_MAX_BUBBLE_FACTS:]
+
+    @staticmethod
+    def _cumulative_bant(analyses: List[Dict[str, Any]], rows: List[Any]) -> Dict[str, Dict[str, Any]]:
+        """Best evidence across calls: the max per-axis score any analysis gave,
+        annotated with the axis's active ledger fact when there is one."""
+        out: Dict[str, Dict[str, Any]] = {}
+        for axis in ("budget", "authority", "need", "timeline"):
+            best_score, best_note = 0, ""
+            for a in analyses:
+                d = (a.get("bant_breakdown") or {}).get(axis) or {}
+                score = d.get("score")
+                if isinstance(score, (int, float)) and score >= best_score:
+                    best_score, best_note = int(score), str(d.get("reason") or "")
+            fact = next((r for r in reversed(rows) if r.category == axis), None)
+            out[axis] = {"score": best_score, "note": fact.text if fact else best_note}
+        return out
+
+    @staticmethod
+    def _sentiment_trend(analyses: List[Dict[str, Any]]) -> str:
+        means = [m for m in (_avg_sentiment(a.get("sentiment_arc")) for a in analyses) if m is not None]
+        if len(means) < 2:
+            return "flat"
+        earlier = sum(means[:-1]) / len(means[:-1])
+        delta = means[-1] - earlier
+        if delta >= _TREND_DELTA:
+            return "improving"
+        if delta <= -_TREND_DELTA:
+            return "declining"
+        spread = max(means) - min(means)
+        return "mixed" if spread >= 2 * _TREND_DELTA else "flat"
 
     # ------------------------------------------------------------------
 
@@ -243,8 +423,11 @@ def get_builder() -> MemoryBubbleBuilder:
 
 
 def build_memory_bubble(contact_key: str, calls: List[Dict[str, Any]], *,
-                        org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    return get_builder().build(contact_key, calls, org_id=org_id)
+                        org_id: Optional[str] = None, call_id: Optional[str] = None,
+                        db: Any = None, lead_id: Optional[str] = None,
+                        facts: Optional[List[Any]] = None) -> Optional[Dict[str, Any]]:
+    return get_builder().build(contact_key, calls, org_id=org_id, call_id=call_id, db=db,
+                               lead_id=lead_id, facts=facts)
 
 
 def contact_key_from_call_id(call_id: str) -> str:
