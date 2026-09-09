@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.auth import get_current_user, require_role
+from app.api.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models import (
     ClientPackage,
@@ -52,7 +52,7 @@ def _service_json(s: OrgService) -> Dict[str, Any]:
 
 
 @services_router.get("", status_code=status.HTTP_200_OK)
-async def list_services(
+def list_services(
     include_inactive: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -86,9 +86,9 @@ def _validated_price(value: Any, field: str = "default_price") -> Optional[int]:
 
 
 @services_router.post("", status_code=status.HTTP_201_CREATED)
-async def create_service(
+def create_service(
     body: Dict[str, Any],
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("clients:write")),
     db: Session = Depends(get_db),
 ):
     name = (body.get("name") or "").strip()
@@ -120,8 +120,8 @@ async def create_service(
 
 
 @services_router.post("/import-from-profile", status_code=status.HTTP_200_OK)
-async def import_services_from_profile(
-    current_user: User = Depends(require_role("founder", "admin")),
+def import_services_from_profile(
+    current_user: User = Depends(require_permission("clients:write")),
     db: Session = Depends(get_db),
 ):
     """Pull the treatments already listed on the Organisation Profile into this
@@ -176,10 +176,10 @@ async def import_services_from_profile(
 
 
 @services_router.patch("/{service_id}", status_code=status.HTTP_200_OK)
-async def update_service(
+def update_service(
     service_id: str,
     body: Dict[str, Any],
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("clients:write")),
     db: Session = Depends(get_db),
 ):
     """Rename, reprice, recategorise or retire a service.
@@ -334,7 +334,7 @@ def _visits_payload(db: Session, lead: Lead) -> Dict[str, Any]:
 
 
 @visits_router.get("/leads/{lead_id}/visits", status_code=status.HTTP_200_OK)
-async def list_visits(
+def list_visits(
     lead_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -433,7 +433,7 @@ def _apply_services(
 
 
 @visits_router.post("/leads/{lead_id}/visits", status_code=status.HTTP_201_CREATED)
-async def create_visit(
+def create_visit(
     lead_id: str,
     body: Dict[str, Any],
     current_user: User = Depends(get_current_user),
@@ -470,7 +470,7 @@ async def create_visit(
 
 
 @visits_router.patch("/visits/{visit_id}", status_code=status.HTTP_200_OK)
-async def update_visit(
+def update_visit(
     visit_id: str,
     body: Dict[str, Any],
     current_user: User = Depends(get_current_user),
@@ -499,7 +499,7 @@ async def update_visit(
 
 
 @visits_router.delete("/visits/{visit_id}", status_code=status.HTTP_200_OK)
-async def delete_visit(
+def delete_visit(
     visit_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -529,7 +529,7 @@ async def delete_visit(
 # ---------------------------------------------------------------------------
 
 @visits_router.post("/leads/{lead_id}/packages", status_code=status.HTTP_201_CREATED)
-async def create_package(
+def create_package(
     lead_id: str,
     body: Dict[str, Any],
     current_user: User = Depends(get_current_user),
@@ -594,7 +594,7 @@ async def create_package(
 
 
 @visits_router.patch("/packages/{package_id}", status_code=status.HTTP_200_OK)
-async def update_package(
+def update_package(
     package_id: str,
     body: Dict[str, Any],
     current_user: User = Depends(get_current_user),
@@ -639,7 +639,7 @@ async def update_package(
 
 
 @visits_router.delete("/packages/{package_id}", status_code=status.HTTP_200_OK)
-async def delete_package(
+def delete_package(
     package_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),

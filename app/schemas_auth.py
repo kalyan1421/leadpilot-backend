@@ -1,8 +1,21 @@
 """Pydantic schemas for the org/user/auth module."""
 
+from enum import Enum
 from typing import Annotated, List, Optional
 
 from pydantic import AfterValidator, BaseModel, EmailStr, Field
+
+
+class Role(str, Enum):
+    """Every role a User row may carry. A request schema typed `role: Role`
+    turns an unknown role into a 422 at the edge instead of a string that
+    reaches the DB and 500s (or worse, persists) — see docs/AUTH.md for what
+    each role may do."""
+
+    founder = "founder"
+    admin = "admin"
+    ad_manager = "ad_manager"
+    telecaller = "telecaller"
 
 
 def _within_bcrypt_limit(v: str) -> str:
@@ -46,17 +59,41 @@ class UserResponse(BaseModel):
     org_name: str
     email: str
     name: str
+    # `str`, not `Role`, on purpose: this is what every authenticated call
+    # renders. A stored role outside the enum (legacy data, a manual SQL edit)
+    # must degrade to "no permissions", not turn /me into a 500 and lock the
+    # account out of the product entirely.
     role: str
     must_reset_password: bool
+    # What this role may do (auth.ROLE_PERMISSIONS). Additive: clients that
+    # branch on `role` keep working, new ones can branch on this instead.
+    permissions: List[str] = []
 
     class Config:
         from_attributes = True
 
 
 class TokenResponse(BaseModel):
+    """Same shape as before plus the refresh fields: existing clients ignore
+    the extras, new ones store `refresh_token` and refresh before
+    `expires_in` seconds are up (docs/AUTH.md)."""
+
     access_token: str
     token_type: str = "bearer"
+    expires_in: int
+    refresh_token: str
     user: UserResponse
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=16, max_length=256)
+
+
+class LogoutRequest(BaseModel):
+    """`refresh_token` is optional so a client that never stored one (the web
+    portal today) can still revoke the access token it is sending as bearer."""
+
+    refresh_token: Optional[str] = Field(None, min_length=16, max_length=256)
 
 
 class ChangePasswordRequest(BaseModel):

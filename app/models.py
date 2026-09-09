@@ -726,3 +726,5 @@ class ClientVisitService(Base):
         return f"<ClientVisitService(name='{self.service_name}', visit_id='{self.visit_id}')>"
 
 from app.models_llm import LlmGeneration  # noqa: E402,F401
+
+from app.models_auth import RefreshToken  # noqa: E402,F401
