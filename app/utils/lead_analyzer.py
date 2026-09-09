@@ -18,6 +18,15 @@ Design (why it's built this way):
 Output contract is unchanged — every field the DB / /score endpoint / memory read is produced:
   sentiment_arc, intent_tags, entities, bant_score, bant_breakdown, lead_verdict,
   call_summary, key_points, next_steps(+action_label), next_action, agent_debrief(+*_note).
+
+Two scoring modes (app.ai.scoring_mode, env SCORING_MODE, default `facts`):
+  facts  Stage A (app/ai/prompts/extract.md, temperature 0) extracts an
+         evidence-bound fact sheet; Stage B (app.ai.rubric, pure Python)
+         computes every score and the verdict from it. Adds `facts`,
+         `rubric_version`, `extraction` and `scoring_mode` to the result.
+  llm    the model emits the scores directly (scoring.md). Kept for the
+         side-by-side comparison in scripts/score_variance.py and as rollback.
+Both go through the same `_assemble`, so the stored contract is identical.
 """
 
 import contextvars
@@ -26,11 +35,13 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from app.ai import gateway
+from app.ai import gateway, rubric
 from app.ai.errors import AnalysisFailed
+from app.ai.extract import EXTRACT_STAGE, FACTS_SCHEMA, CallFacts, parse_facts
 from app.ai.prompts import load_prompt, render_org_context
+from app.ai.scoring_mode import scoring_mode
 from app.config import settings
-from app.utils.lead_intelligence import sentiment_label
+from app.utils.lead_intelligence import _avg_sentiment, sentiment_label
 
 _MAP_WORKERS = 4  # bounded concurrency for per-chunk map calls on long transcripts
 
@@ -299,15 +310,24 @@ _DIGEST_SCHEMA: Dict[str, Any] = {
 _SCORING_PROMPT = load_prompt("scoring")
 _SENTIMENT_PROMPT = load_prompt("sentiment")
 _DIGEST_PROMPT = load_prompt("digest")
+_EXTRACT_PROMPT = load_prompt("extract")
 _SCORING_SYS = _SCORING_PROMPT.text
 _SENTIMENT_SYS = _SENTIMENT_PROMPT.text
 _DIGEST_SYS = _DIGEST_PROMPT.text
+_EXTRACT_SYS = _EXTRACT_PROMPT.text
+
+# Stage A runs at exactly 0: it answers yes/no-with-a-turn questions, and the
+# only reason to sample is to explore — there is nothing to explore here.
+_EXTRACT_TEMPERATURE = 0.0
 
 # Which versioned prompt + ledger stage each forced tool call belongs to.
+# The extraction tool is named after its stage (`extract`) so the ledger
+# stage and the tool name the transports advertise are one word.
 _TOOL_STAGES = {
     "record_analysis": ("score", _SCORING_PROMPT),
     "record_sentiment": ("sentiment", _SENTIMENT_PROMPT),
     "record_digest": ("digest", _DIGEST_PROMPT),
+    EXTRACT_STAGE: (EXTRACT_STAGE, _EXTRACT_PROMPT),
 }
 
 
@@ -381,13 +401,11 @@ class LeadAnalyzer:
         # per-turn output and stays in small parallel chunks.
         chunks = _chunk(turns, _SCORE_WINDOW_TURNS, _CHUNK_OVERLAP)
         sentiment_chunks = _chunk(turns, _CHUNK_TURNS, 0)
+        mode = scoring_mode()
 
-        def _score() -> Dict[str, Any]:
-            if len(chunks) == 1:
-                return self._call(
-                    self._score_messages(self._numbered(turns), org_context, quality,
-                                         roles_unreliable),
-                    _SCORING_SCHEMA, "record_analysis")
+        def _digests() -> List[Dict[str, Any]]:
+            """Map step for calls beyond the single-pass window: one digest per
+            chunk, in parallel. Shared by both scoring modes."""
             logger.info(f"Lead analysis: long call → map-reduce over {len(chunks)} chunks")
             def _digest(c):
                 rng = [c["start"], c["start"] + len(c["turns"]) - 1]
@@ -415,29 +433,77 @@ class LeadAnalyzer:
                     f"Lead analysis: {failed_count}/{len(digests)} segment digests "
                     "failed — reduce step will score from a partial picture of the call"
                 )
+            return digests
+
+        def _reduce_budget(digests: List[Dict[str, Any]]) -> int:
             # Scale with digest count like _sentiment already scales with
-            # turn count (line ~368) — the reduce prompt concatenates one
-            # block per digest, so a call with many segments starts with
-            # a larger prompt than _BASE_MAX_TOKENS was sized for, making
-            # it more likely to truncate on the very first attempt purely
-            # from segment count rather than genuine reasoning length.
-            reduce_budget = max(_BASE_MAX_TOKENS, len(digests) * 500)
+            # turn count — the reduce prompt concatenates one block per
+            # digest, so a call with many segments starts with a larger
+            # prompt than _BASE_MAX_TOKENS was sized for, making it more
+            # likely to truncate on the very first attempt purely from
+            # segment count rather than genuine reasoning length.
+            return max(_BASE_MAX_TOKENS, len(digests) * 500)
+
+        def _score() -> Dict[str, Any]:
+            """llm mode: the model emits the scores (scoring.md)."""
+            if len(chunks) == 1:
+                return self._call(
+                    self._score_messages(self._numbered(turns), org_context, quality,
+                                         roles_unreliable),
+                    _SCORING_SCHEMA, "record_analysis")
+            digests = _digests()
             return self._call(self._reduce_messages(digests, org_context, quality,
                                                     roles_unreliable),
-                              _SCORING_SCHEMA, "record_analysis", max_tokens=reduce_budget)
+                              _SCORING_SCHEMA, "record_analysis", max_tokens=_reduce_budget(digests))
+
+        def _extract() -> Tuple[CallFacts, bool]:
+            """facts mode, Stage A: the model records facts (extract.md) at
+            temperature 0. Returns (facts, from_digests)."""
+            if len(chunks) == 1:
+                payload = self._call(
+                    self._extract_messages(self._numbered(turns), org_context, quality, roles_unreliable),
+                    FACTS_SCHEMA, EXTRACT_STAGE, temperature=_EXTRACT_TEMPERATURE)
+                return parse_facts(payload, len(turns)), False
+            digests = _digests()
+            payload = self._call(
+                self._extract_reduce_messages(digests, org_context, quality, roles_unreliable),
+                FACTS_SCHEMA, EXTRACT_STAGE, max_tokens=_reduce_budget(digests),
+                temperature=_EXTRACT_TEMPERATURE)
+            return parse_facts(payload, len(turns), from_digests=True), True
 
         # Sentiment is computed straight from `chunks` — it doesn't depend on
-        # scoring/digests at all, so run it concurrently with _score() instead
-        # of after it. Was previously sequential (scoring fully done, *then*
-        # sentiment started), wasting the entire sentiment phase's wall-clock
-        # time on every call.
+        # scoring/digests at all, so run it concurrently with the scoring
+        # stage instead of after it. Was previously sequential (scoring fully
+        # done, *then* sentiment started), wasting the entire sentiment
+        # phase's wall-clock time on every call.
         with ThreadPoolExecutor(max_workers=2) as top_ex:
-            score_future = top_ex.submit(_in_context(_score))
+            stage_future = top_ex.submit(_in_context(_extract if mode == "facts" else _score))
             sentiment_future = top_ex.submit(_in_context(self._sentiment), sentiment_chunks)
-            scoring = score_future.result()
+            stage_out = stage_future.result()
             arc, intent = sentiment_future.result()
 
-        result = self._assemble(scoring, arc, intent, turns)
+        if mode == "facts":
+            facts, from_digests = stage_out
+            # Stage B. The prospect's mean sentiment (already on the stored
+            # -1..1 scale) is the one input the rubric takes from the
+            # sentiment call: a hostile prospect cannot be Hot.
+            shape = rubric.call_shape(turns, prospect_sentiment_mean=_avg_sentiment(arc))
+            scored = rubric.score_call(facts, shape)
+            scoring = rubric.scoring_payload(facts, scored)
+            result = self._assemble(scoring, arc, intent, turns)
+            result["scoring_mode"] = "facts"
+            result["rubric_version"] = scored.rubric_version
+            result["facts"] = facts.model_dump()
+            result["extraction"] = {
+                "prompt": f"{_EXTRACT_PROMPT.name}@{_EXTRACT_PROMPT.version}",
+                "prompt_sha256": _EXTRACT_PROMPT.sha256,
+                "input": "digest_map_reduce" if from_digests else "single_pass",
+                "turns": len(turns),
+            }
+        else:
+            scoring = stage_out
+            result = self._assemble(scoring, arc, intent, turns)
+            result["scoring_mode"] = "llm"
         # Both caveats below piggyback on relevance_reason, the one field
         # that already renders on the mobile Score tab ("Relevance note:
         # ..."), rather than adding a new field that would need a mobile
@@ -477,16 +543,18 @@ class LeadAnalyzer:
     # -- LLM calls -----------------------------------------------------------
 
     def _call(self, messages: List[Dict[str, str]], schema: Dict[str, Any], tool: str,
-              max_tokens: int = _BASE_MAX_TOKENS) -> Dict[str, Any]:
+              max_tokens: int = _BASE_MAX_TOKENS, temperature: Optional[float] = None) -> Dict[str, Any]:
         """One structured call through the gateway, which owns retries, the
         truncation ladder (x2 up to _MAX_TOKEN_CEILING — sarvam-105b's context
         is 128K total, so doubling from 32000 twice would ask for the whole
-        window), the circuit breaker and the ledger row."""
+        window), the circuit breaker and the ledger row. `temperature=None`
+        is the gateway default (EXTRACT_TEMPERATURE); Stage A passes 0."""
         stage, prompt = _TOOL_STAGES.get(tool, (tool, _SCORING_PROMPT))
         generation = gateway.get_provider(self.provider).generate_structured(
             prompt=prompt, schema=schema, messages=messages,
             input_text=messages[-1].get("content", "") if messages else "",
             stage=stage, max_output_tokens=max_tokens, ceiling=_MAX_TOKEN_CEILING, model=self.model,
+            temperature=temperature,
         )
         return generation.parsed
 
@@ -632,10 +700,34 @@ class LeadAnalyzer:
         return [{"role": "system", "content": _DIGEST_SYS},
                 {"role": "user", "content": f"CALL SEGMENT:\n{text}"}]
 
-    def _reduce_messages(
+    def _extract_messages(
+        self, text: str, org_context: Optional[Dict[str, Any]] = None,
+        quality: Optional[str] = None, roles_unreliable: bool = False,
+    ) -> List[Dict[str, str]]:
+        """Stage A over the full numbered transcript — same context blocks
+        as scoring (org KB, STT quality, role warning), different question."""
+        return [{"role": "system", "content": _EXTRACT_SYS + self._org_context_block(org_context)
+                  + self._quality_block(quality) + self._role_warning_block(roles_unreliable)},
+                {"role": "user", "content": f"TRANSCRIPT:\n{text}"}]
+
+    def _extract_reduce_messages(
         self, digests: List[Dict[str, Any]], org_context: Optional[Dict[str, Any]] = None,
         quality: Optional[str] = None, roles_unreliable: bool = False,
     ) -> List[Dict[str, str]]:
+        """Stage A over segment digests (calls beyond the single-pass window).
+        Turn citations the model makes here are cleared by validate_facts —
+        it never read the lines — so it is told not to bother."""
+        return [{"role": "system", "content": _EXTRACT_SYS + self._org_context_block(org_context)
+                  + self._quality_block(quality) + self._role_warning_block(roles_unreliable)},
+                {"role": "user", "content": "The call was long; here are ordered segment digests. "
+                                            "Record the facts for the WHOLE call from them. You did not "
+                                            "read the transcript lines, so leave every evidence_turn and "
+                                            "turn null; for open_questions and prospect_buy_signals use "
+                                            "only turn numbers listed under a segment's 'key turns':\n\n"
+                                            f"{self._digest_block(digests)}"}]
+
+    @staticmethod
+    def _digest_block(digests: List[Dict[str, Any]]) -> str:
         digests = [d if isinstance(d, dict) else {} for d in digests]  # tolerate bad map output
         # `d.get(field)` alone rendered a missing field as the literal string
         # "None" in the prompt (e.g. "budget=None") — text the reduce-step
@@ -648,7 +740,7 @@ class LeadAnalyzer:
         def _rng(d):
             r = d.get("_turn_range")
             return f" (Turns {r[0]}-{r[1]})" if isinstance(r, list) and len(r) == 2 else ""
-        block = "\n\n".join(
+        return "\n\n".join(
             f"--- SEGMENT {i + 1}{_rng(d)} ---\nsummary: {_f(d.get('summary'))}\n"
             f"key turns: {', '.join(str(k) for k in (d.get('key_turns') or []) if type(k) is int) or 'not stated'}\n"
             f"signals: {', '.join(d.get('signals') or [])}\n"
@@ -658,12 +750,17 @@ class LeadAnalyzer:
             f"timeline={_f(d.get('timeline'))} location={_f(d.get('location'))} product={_f(d.get('product_interest'))}"
             for i, d in enumerate(digests)
         )
+
+    def _reduce_messages(
+        self, digests: List[Dict[str, Any]], org_context: Optional[Dict[str, Any]] = None,
+        quality: Optional[str] = None, roles_unreliable: bool = False,
+    ) -> List[Dict[str, str]]:
         return [{"role": "system", "content": _SCORING_SYS + self._org_context_block(org_context)
                   + self._quality_block(quality) + self._role_warning_block(roles_unreliable)},
                 {"role": "user", "content": "The call was long; here are ordered segment digests. "
                                             "Score the WHOLE call from them. For *_evidence_turns cite "
                                             "only turn numbers listed under a segment's 'key turns' or "
-                                            f"inside its turn range:\n\n{block}"}]
+                                            f"inside its turn range:\n\n{self._digest_block(digests)}"}]
 
     # -- assembly into the output contract ---------------------------------
 
