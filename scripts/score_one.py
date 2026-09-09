@@ -2,8 +2,10 @@
 Score / inspect ONE call — so a developer can check the scores (and the exact
 system prompt that drives them) against a real recording.
 
-The base that makes every score behave the same way is the system prompt
-`app/ai/prompts/scoring.md` (versioned). This tool lets you see it and
+The base that makes every score behave the same way is a versioned system
+prompt: `app/ai/prompts/extract.md` in `facts` mode (the model records facts,
+`app/ai/rubric.py` does the arithmetic) or `app/ai/prompts/scoring.md` in
+`llm` mode (the model emits the numbers). This tool lets you see them and
 run it on any call.
 
 Usage:
@@ -116,7 +118,8 @@ def main():
     if args.prompt:
         # Prompts are versioned files under app/ai/prompts/; the version and
         # hash printed here are what every llm_generations row carries.
-        for title, name in [("SCORING (drives all scores)", "scoring"),
+        for title, name in [("EXTRACT — Stage A, drives every score in `facts` mode", "extract"),
+                            ("SCORING — `llm` mode only", "scoring"),
                             ("SENTIMENT", "sentiment"), ("DIGEST (long calls)", "digest")]:
             p = load_prompt(name)
             print("=" * 72)
