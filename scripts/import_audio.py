@@ -13,13 +13,20 @@ from datetime import datetime
 from app.config import settings
 from app.database import SessionLocal
 from app.models import AudioCall, Lead
-from app.utils.s3 import get_storage_manager
+from app.services.pipeline import run_pipeline
+from app.storage import content_type_for, extension_of, get_storage
 from app.utils.memory_bubble import slugify_contact
-from app.api.calls import _process_uploaded_recording
+
+
+def _store(path: str, call_id: str) -> str:
+    """Copy one source file into the configured backend, returning its URL."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    ext = extension_of(path) or "mp3"
+    return get_storage().put(call_id, data, ext=ext, content_type=content_type_for(ext))
 
 
 def import_audio_files(force: bool = False):
-    manager = get_storage_manager()
     audio_dir = settings.audio_source_path
     files = [f for f in glob.glob(os.path.join(audio_dir, "*"))
              if f.lower().endswith((".mp3", ".mpeg", ".wav", ".m4a", ".flac"))]
@@ -43,16 +50,15 @@ def import_audio_files(force: bool = False):
                     print(f"  {name}: already imported - skip")
                     continue
             call_id = f"call_{slug}_{uuid.uuid4().hex[:8]}"
-            audio_url = manager.save_audio_file(path, call_id)
+            audio_url = _store(path, call_id)
             if not db.query(Lead).filter(Lead.contact_key == slug).first():
                 db.add(Lead(id=str(uuid.uuid4()), contact_key=slug,
                             name=name.replace("_", " ").title(), status="contacted"))
             db.add(AudioCall(call_id=call_id, timestamp=datetime.utcnow(),
                              transcript={"turns": []}, audio_file_url=audio_url))
             db.commit()
-            stored = manager.get_audio_file_path(call_id) or path
             print(f"  {name} -> {call_id}: running Sarvam pipeline (transcribe -> analyse -> memory)...")
-            _process_uploaded_recording(call_id, stored)
+            run_pipeline(call_id, audio_url)
     finally:
         db.close()
 

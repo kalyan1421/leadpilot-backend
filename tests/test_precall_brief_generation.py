@@ -23,8 +23,9 @@ Two independent defects produced that log line, and each is pinned here:
 
 import pytest
 
-import app.api.calls as calls
 import app.utils.sarvam as sarvam
+from app.services import memory
+from app.workers import locks
 from app.utils.precall_brief import _MAX_TOKENS
 from app.utils.sarvam import SarvamTruncatedError
 import time
@@ -195,14 +196,14 @@ def _clear_job_state():
 
 
 def _set_cooldown(org_id, contact_key):
-    calls._locks.get_lock().acquire(calls._brief_lock_key("cooldown", org_id, contact_key), 10 ** 6)
+    locks.get_lock().acquire(memory.brief_lock_key("cooldown", org_id, contact_key), 10 ** 6)
 
 
 def _capture_scheduling(monkeypatch):
     """Replace the task dispatch with a recorder — the scheduling decision is
     what's under test, not the worker itself."""
     started = []
-    monkeypatch.setattr(calls, "enqueue", lambda task, *args, **kwargs: started.append(args))
+    monkeypatch.setattr(memory, "enqueue", lambda task, *args, **kwargs: started.append(args))
     return started
 
 
@@ -210,7 +211,7 @@ def test_fresh_brief_is_served_from_cache_without_scheduling(monkeypatch):
     started = _capture_scheduling(monkeypatch)
     bubble = _Bubble(brief={"opening_line": "hi"}, total_calls=3, snapshot=3)
 
-    result = calls._get_or_build_precall_brief(
+    result = memory.get_or_build_precall_brief(
         None, "org-1", "9063290012", bubble, None, "kalyan", "hot")
 
     assert result["status"] == "ready"
@@ -224,7 +225,7 @@ def test_stale_brief_is_served_immediately_while_regenerating(monkeypatch):
     started = _capture_scheduling(monkeypatch)
     bubble = _Bubble(brief={"opening_line": "old"}, total_calls=4, snapshot=3)
 
-    result = calls._get_or_build_precall_brief(
+    result = memory.get_or_build_precall_brief(
         None, "org-1", "9063290012", bubble, None, "kalyan", "hot")
 
     assert result["status"] == "generating"
@@ -235,10 +236,10 @@ def test_stale_brief_is_served_immediately_while_regenerating(monkeypatch):
 def test_missing_brief_returns_none_and_schedules_one_job(monkeypatch):
     started = _capture_scheduling(monkeypatch)
 
-    first = calls._get_or_build_precall_brief(
+    first = memory.get_or_build_precall_brief(
         None, "org-1", "9063290012", None, None, "kalyan", None)
     # Pre-Call screen reopened / pulled to refresh while the first job runs.
-    second = calls._get_or_build_precall_brief(
+    second = memory.get_or_build_precall_brief(
         None, "org-1", "9063290012", None, None, "kalyan", None)
 
     assert first["brief"] is None and first["status"] == "generating"
@@ -250,7 +251,7 @@ def test_failed_generation_is_not_retried_on_every_screen_open(monkeypatch):
     started = _capture_scheduling(monkeypatch)
     _set_cooldown("org-1", "9063290012")
 
-    result = calls._get_or_build_precall_brief(
+    result = memory.get_or_build_precall_brief(
         None, "org-1", "9063290012", None, None, "kalyan", None)
 
     assert result["brief"] is None
@@ -261,7 +262,7 @@ def test_explicit_rebuild_overrides_the_failure_cooldown(monkeypatch):
     started = _capture_scheduling(monkeypatch)
     _set_cooldown("org-1", "9063290012")
 
-    calls._get_or_build_precall_brief(
+    memory.get_or_build_precall_brief(
         None, "org-1", "9063290012", None, None, "kalyan", None, force=True)
 
     assert len(started) == 1

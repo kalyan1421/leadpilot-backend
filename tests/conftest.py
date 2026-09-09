@@ -1,6 +1,9 @@
 """Shared pytest fixtures — an isolated in-memory SQLite DB per test, so tests
 never touch the real dev/prod Postgres database and leave nothing behind."""
 
+import sqlite3
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -11,6 +14,77 @@ import app.database as app_database
 from app.database import Base, get_db
 from app.main import app
 from app.ratelimit import limiter
+
+
+# ---------------------------------------------------------------------------
+# Serialising the one shared SQLite connection
+# ---------------------------------------------------------------------------
+#
+# The suite runs the whole app in-process, and several code paths do real work
+# on threads: the upload pipeline (BackgroundTasks), the eager task dispatcher
+# (memory rebuild, pre-call brief, translation) and the AI gateway's ledger
+# writes. Every one of them must see the SAME in-memory database as the test
+# that started it, which is why the engine below uses StaticPool — one SQLite
+# connection, handed to every thread.
+#
+# pysqlite does not serialise concurrent use of a single connection. Two
+# threads inside sqlite3_step at once segfault the interpreter rather than
+# raising, which is what happened once the pipeline, the memory task and the
+# ledger all wrote during one upload test.
+#
+# Production never has this shape: each thread takes its own connection from
+# the Postgres pool. So the fix belongs here, in the harness. Every call that
+# enters SQLite's C API takes one re-entrant lock, which is the granularity
+# that matters — statements from different threads may still interleave, on
+# their own cursors, exactly as they would against Postgres.
+
+_SQLITE_LOCK = threading.RLock()
+
+
+class _SerializedCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def __getattr__(self, name):
+        attr = getattr(self._cursor, name)
+        if not callable(attr):
+            return attr
+
+        def _locked(*args, **kwargs):
+            with _SQLITE_LOCK:
+                return attr(*args, **kwargs)
+
+        return _locked
+
+    def __iter__(self):
+        with _SQLITE_LOCK:
+            return iter(list(self._cursor))
+
+
+class _SerializedConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def cursor(self, *args, **kwargs):
+        with _SQLITE_LOCK:
+            return _SerializedCursor(self._connection.cursor(*args, **kwargs))
+
+    def __getattr__(self, name):
+        attr = getattr(self._connection, name)
+        if not callable(attr):
+            return attr
+
+        def _locked(*args, **kwargs):
+            with _SQLITE_LOCK:
+                return attr(*args, **kwargs)
+
+        return _locked
+
+
+def _serialized_sqlite_connection():
+    return _SerializedConnection(
+        sqlite3.connect(":memory:", check_same_thread=False)
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -133,7 +207,7 @@ def _disable_rate_limiter():
 def db_session(monkeypatch):
     engine = create_engine(
         "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
+        creator=_serialized_sqlite_connection,
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)

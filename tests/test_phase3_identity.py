@@ -22,7 +22,7 @@ import sqlalchemy as sa
 
 import app.utils.sarvam as sarvam
 from app.models import AudioCall, Lead, Organization
-from app.utils.local_storage import local_storage_manager
+from app.storage import backend_for_scheme
 from app.utils.memory_bubble import contact_key_from_call_id
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,7 +70,7 @@ def _call(db, org_id, call_id, lead_id=None):
 # --------------------------------------------------------------------------
 
 def test_upload_links_the_new_call_to_its_lead(client, db_session, monkeypatch, tmp_path):
-    monkeypatch.setattr(local_storage_manager, "storage_path", str(tmp_path))
+    monkeypatch.setattr(backend_for_scheme("local"), "storage_path", str(tmp_path))
     os.makedirs(str(tmp_path), exist_ok=True)
     res = client.post(
         "/api/auth/register",
@@ -202,9 +202,17 @@ def test_phase3_migrations_import_and_chain_onto_the_existing_graph(monkeypatch)
     assert callable(lead_id.upgrade) and callable(lead_id.downgrade)
     assert callable(indexes.upgrade) and callable(indexes.downgrade)
 
+    # One linear chain, still passing through the phase-2 ledger revision.
+    # The head itself is NOT pinned — each wave adds a revision on top of it,
+    # and pinning it here would just make every one of them edit this test.
     heads = set(graph) - {d for d in graph.values() if d}
     assert len(heads) == 1, f"expected a single head, got {heads}"
-    assert "ff5y6z7a8b9c" in graph, "the phase-3 chain must still be part of the graph"
+    ancestors, cursor = set(), next(iter(heads))
+    while cursor:
+        assert cursor not in ancestors, f"cycle in the revision graph at {cursor}"
+        ancestors.add(cursor)
+        cursor = graph[cursor]
+    assert {"ff5y6z7a8b9c", indexes.revision, lead_id.revision} <= ancestors
 
     # The migration's index list and the models' __table_args__ must agree.
     model_indexes = {

@@ -6,7 +6,7 @@ the dev/no-Redis mode the app must keep working in. What is pinned:
   - POST /upload still returns 202 first and the job still reaches "done"
     without Redis: eager dispatch from a request handler goes through
     BackgroundTasks, not inline (app.workers.dispatch.enqueue).
-  - The upload's temp file is unlinked (audit finding #10).
+  - The upload writes straight to storage — no temp file (audit finding #10).
   - process_recording is idempotent: a redelivery for a completed call never
     re-bills STT/LLM.
   - recover_stuck_jobs ENQUEUES (routing memory/brief rows by prefix) instead
@@ -27,9 +27,12 @@ from unittest.mock import patch
 
 import pytest
 
-import app.api.calls as calls
+import tempfile
+
 import app.utils.sarvam as sarvam
 from app.models import AudioCall, LeadAnalysis, ProcessingJob
+from app.services import memory, pipeline
+from app.storage import resolve
 from app.workers import dispatch, locks
 from app.workers.celery_app import celery_app, is_eager
 from app.workers.tasks import (
@@ -57,16 +60,17 @@ def test_eager_upload_returns_202_and_job_reaches_done(client, db_session, monke
     _redirect_local_storage(monkeypatch, tmp_path)
     token = _register_founder(client)["access_token"]
 
-    # Record the temp file the endpoint creates so its removal can be asserted.
+    # The upload used to round-trip through a temp file that leaked; now the
+    # bytes go straight to the storage backend. Record any temp file created.
     created = []
-    real_ntf = calls.tempfile.NamedTemporaryFile
+    real_ntf = tempfile.NamedTemporaryFile
 
     def _recording_ntf(*a, **kw):
         f = real_ntf(*a, **kw)
         created.append(f.name)
         return f
 
-    monkeypatch.setattr(calls.tempfile, "NamedTemporaryFile", _recording_ntf)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", _recording_ntf)
 
     with patch.object(sarvam, "transcribe_file", return_value=dict(_GOOD_TRANSCRIPT)), \
          patch.object(sarvam, "sarvam_extract", side_effect=_canned_sarvam_extract):
@@ -87,7 +91,9 @@ def test_eager_upload_returns_202_and_job_reaches_done(client, db_session, monke
     assert status_res.status_code == 200, status_res.text
     assert status_res.json()["current_stage"] == "done" and status_res.json()["failed"] is False
 
-    assert created and not any(os.path.exists(p) for p in created), "upload temp file must be unlinked"
+    assert created == [], "upload must write to storage directly, not via a temp file"
+    stored = db_session.query(AudioCall).filter(AudioCall.call_id == call_id).one().audio_file_url
+    assert stored.startswith("local://") and resolve(stored).exists()
 
     # The memory rebuild was enqueued as its own task with its own row, and the
     # recording's row stayed "done" whatever happened to it (every live LLM
@@ -120,7 +126,7 @@ def test_process_recording_is_idempotent_on_a_completed_analysis(db_session, mon
         raise AssertionError("STT must not run again for a completed call")
 
     monkeypatch.setattr(sarvam, "transcribe_file", _must_not_transcribe)
-    monkeypatch.setattr(calls, "enqueue", lambda *a, **kw: None)  # no memory follow-up here
+    monkeypatch.setattr(pipeline, "enqueue", lambda *a, **kw: None)  # no memory follow-up here
 
     for _ in range(2):  # a redelivery looks exactly like the first delivery
         result = process_recording.apply(args=[call_id, "/nonexistent/audio.mp3"])
@@ -153,15 +159,15 @@ def test_recover_stuck_jobs_enqueues_instead_of_executing(db_session, monkeypatc
     db_session.commit()
 
     enqueued = []
-    monkeypatch.setattr(calls, "enqueue", lambda task, *args, **kw: enqueued.append((task.name, args)))
+    monkeypatch.setattr(pipeline, "enqueue", lambda task, *args, **kw: enqueued.append((task.name, args)))
 
     def _never_inline(*a, **kw):
         raise AssertionError("recovery must not run the pipeline inline")
 
-    monkeypatch.setattr(calls, "_process_uploaded_recording", _never_inline)
-    monkeypatch.setattr(calls, "_rebuild_memory_async", _never_inline)
+    monkeypatch.setattr(pipeline, "run_pipeline", _never_inline)
+    monkeypatch.setattr(memory, "rebuild_memory_job", _never_inline)
 
-    assert calls.recover_stuck_jobs() == 2
+    assert pipeline.recover_stuck_jobs() == 2
     assert sorted(enqueued) == [
         ("leadpilot.process_recording", ("call_stuck_1", "/tmp/a.mp3")),
         ("leadpilot.rebuild_memory", ("call_done_2", "org-p1")),
@@ -181,7 +187,7 @@ def test_recovery_in_broker_mode_leaves_fresh_running_rows_alone(db_session, mon
     executing right now on a worker that did not restart. Only rows older than
     the task hard time limit (or explicitly failed) are re-enqueued."""
     now = datetime.now(timezone.utc)
-    old = now - timedelta(seconds=calls._RECOVERY_STALE_AFTER_SECONDS + 60)
+    old = now - timedelta(seconds=pipeline.RECOVERY_STALE_AFTER_SECONDS + 60)
     db_session.add_all([
         ProcessingJob(id="f1", call_id="call_fresh", audio_path="/tmp/f.mp3", stage="transcribe",
                       status="running", attempts=1, max_attempts=3, updated_at=now),
@@ -192,11 +198,11 @@ def test_recovery_in_broker_mode_leaves_fresh_running_rows_alone(db_session, mon
     ])
     db_session.commit()
 
-    monkeypatch.setattr(calls, "is_eager", lambda: False)
+    monkeypatch.setattr(pipeline, "is_eager", lambda: False)
     enqueued = []
-    monkeypatch.setattr(calls, "enqueue", lambda task, *args, **kw: enqueued.append(args[0]))
+    monkeypatch.setattr(pipeline, "enqueue", lambda task, *args, **kw: enqueued.append(args[0]))
 
-    assert calls.recover_stuck_jobs() == 2
+    assert pipeline.recover_stuck_jobs() == 2
     assert sorted(enqueued) == ["call_failed_fresh", "call_stale"]
 
 
@@ -215,7 +221,7 @@ def test_recovery_runs_through_the_bounded_eager_pool(db_session, monkeypatch):
         with mutex:
             running["n"] -= 1
 
-    monkeypatch.setattr(calls, "_process_uploaded_recording", fake_pipeline)
+    monkeypatch.setattr(pipeline, "run_pipeline", fake_pipeline)
     n = dispatch.EAGER_CONCURRENCY + 3
     db_session.add_all(
         ProcessingJob(id=f"p{i}", call_id=f"call_pool_{i}", audio_path=f"/tmp/{i}.mp3", stage="transcribe",
@@ -225,7 +231,7 @@ def test_recovery_runs_through_the_bounded_eager_pool(db_session, monkeypatch):
     db_session.commit()
 
     started = time.monotonic()
-    assert calls.recover_stuck_jobs() == n
+    assert pipeline.recover_stuck_jobs() == n
     assert time.monotonic() - started < 0.1, "must enqueue and return, not wait for the jobs"
     assert dispatch.drain_eager(timeout=10.0)
     assert 1 < peak["n"] <= dispatch.EAGER_CONCURRENCY
@@ -238,7 +244,7 @@ def test_recovery_runs_through_the_bounded_eager_pool(db_session, monkeypatch):
 @pytest.mark.parametrize("ok, status", [(True, "done"), (False, "failed")])
 def test_rebuild_memory_task_writes_its_own_job_row(db_session, monkeypatch, ok, status):
     call_id = _seed_completed_call(db_session, call_id="call_phase1_mem_0001")
-    monkeypatch.setattr(calls, "_rebuild_memory_async", lambda cid, org: ok)
+    monkeypatch.setattr(memory, "rebuild_memory_job", lambda cid, org: ok)
 
     result = rebuild_memory.apply(args=[call_id, "org-p1"])
     assert result.successful()
@@ -253,18 +259,18 @@ def test_rebuild_memory_task_writes_its_own_job_row(db_session, monkeypatch, ok,
 
 def test_build_precall_brief_task_writes_job_row_and_releases_lock(db_session, monkeypatch):
     org, key = "org-p1", "9063290012"
-    inflight = calls._brief_lock_key("inflight", org, key)
-    cooldown = calls._brief_lock_key("cooldown", org, key)
+    inflight = memory.brief_lock_key("inflight", org, key)
+    cooldown = memory.brief_lock_key("cooldown", org, key)
 
     # Scheduling takes the in-flight lock and enqueues exactly once.
     enqueued = []
-    monkeypatch.setattr(calls, "enqueue", lambda task, *args, **kw: enqueued.append(args))
-    assert calls._schedule_precall_brief(org, key, "Kalyan", "hot") is True
-    assert calls._schedule_precall_brief(org, key, "Kalyan", "hot") is False, "second open must not enqueue"
+    monkeypatch.setattr(memory, "enqueue", lambda task, *args, **kw: enqueued.append(args))
+    assert memory.schedule_precall_brief(org, key, "Kalyan", "hot") is True
+    assert memory.schedule_precall_brief(org, key, "Kalyan", "hot") is False, "second open must not enqueue"
     assert len(enqueued) == 1 and locks.get_lock().is_held(inflight)
 
     # A successful generation: row done, lock released, no cooldown.
-    monkeypatch.setattr(calls, "_build_precall_brief", lambda *a, **kw: {"status": "ready", "brief": {"opening_line": "hi"}})
+    monkeypatch.setattr(memory, "build_precall_brief", lambda *a, **kw: {"status": "ready", "brief": {"opening_line": "hi"}})
     assert build_precall_brief.apply(args=[org, key, "Kalyan", "hot"]).successful()
     row = db_session.query(ProcessingJob).filter(ProcessingJob.call_id == brief_job_key(org, key)).first()
     assert row is not None and (row.stage, row.status, row.org_id) == ("brief", "done", org)
@@ -272,15 +278,15 @@ def test_build_precall_brief_task_writes_job_row_and_releases_lock(db_session, m
 
     # A failed generation: row failed, lock released, cooldown set so the
     # next screen open does not start another doomed job.
-    assert calls._schedule_precall_brief(org, key, "Kalyan", "hot") is True
-    monkeypatch.setattr(calls, "_build_precall_brief", lambda *a, **kw: {"status": "error"})
+    assert memory.schedule_precall_brief(org, key, "Kalyan", "hot") is True
+    monkeypatch.setattr(memory, "build_precall_brief", lambda *a, **kw: {"status": "error"})
     assert build_precall_brief.apply(args=[org, key, "Kalyan", "hot"]).successful()
     db_session.expire_all()
     row = db_session.query(ProcessingJob).filter(ProcessingJob.call_id == brief_job_key(org, key)).first()
     assert row.status == "failed" and row.error
     assert not locks.get_lock().is_held(inflight) and locks.get_lock().is_held(cooldown)
-    assert calls._schedule_precall_brief(org, key, "Kalyan", "hot") is False
-    assert calls._schedule_precall_brief(org, key, "Kalyan", "hot", force=True) is True, "force clears the cooldown"
+    assert memory.schedule_precall_brief(org, key, "Kalyan", "hot") is False
+    assert memory.schedule_precall_brief(org, key, "Kalyan", "hot", force=True) is True, "force clears the cooldown"
 
 
 # ---------------------------------------------------------------------------
