@@ -13,7 +13,7 @@ runs nightly so that state is visible instead of silent:
      labelled dimension misses its MAE bar.
 
 The bar and dimension list are imported read-only from scripts/gold_set_eval.py
-(DIMS_SCALED, MAE_BAR, MIN_N, _bar_for). The MAE loop itself is re-implemented
+(DIMS_SCALED, MAE_BAR, MIN_N, bar_for). The MAE loop itself is re-implemented
 here: gold_set_eval keeps that logic inline in main() and falls back to a LIVE
 model call for any call without a stored analysis, which is exactly what this
 script must not do. Factoring a pure `evaluate()` out of gold_set_eval and
@@ -40,7 +40,7 @@ import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional
 
-from gold_set_eval import DIMS, DIMS_SCALED, MAE_BAR, MIN_N, _bar_for  # noqa: E402 — read-only
+from gold_set_eval import DIMS, DIMS_SCALED, MAE_BAR, MIN_N, bar_for  # noqa: E402 — read-only
 
 logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
@@ -135,7 +135,7 @@ def evaluate(gold: List[Dict[str, Any]], ai_scores: Dict[str, Dict[str, Optional
     for d, scale in DIMS_SCALED:
         ps = pairs[d]
         n = len(ps)
-        bar = _bar_for(d)
+        bar = bar_for(d)
         if n == 0:
             dims[d] = {"n": 0, "mae": None, "bar": bar, "scale": scale, "status": "no_data"}
             continue

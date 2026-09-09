@@ -312,6 +312,10 @@ def test_the_board_costs_the_same_at_ten_leads_and_at_fifty(client, db_session):
     org_id = _org_id(db_session, founder)
     for i in range(10):
         _lead(db_session, org_id, f"98000{i:06d}")
+    # Warm the auth token-denylist LRU (60s TTL) first: its one-off lookup is
+    # not the board's cost, and counting it would make the first sample bigger
+    # than the second for a reason that has nothing to do with row count.
+    client.get("/api/leads/board", headers=headers)
     small = _count_statements(db_session, lambda: client.get("/api/leads/board", headers=headers))
     for i in range(10, 50):
         _lead(db_session, org_id, f"98000{i:06d}")
