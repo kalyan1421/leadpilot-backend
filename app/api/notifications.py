@@ -13,7 +13,7 @@ from typing import Any, Dict
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_role
+from app.api.auth import require_permission
 from app.database import get_db
 from app.models import User
 from app.services import notifications
@@ -26,7 +26,7 @@ router = APIRouter()
 def get_notifications(
     unread_only: bool = False,
     limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Newest first, with the org's unread count for the bell badge."""
@@ -36,7 +36,7 @@ def get_notifications(
 @router.patch("/notifications/{notification_id}/read", status_code=status.HTTP_200_OK)
 def mark_notification_read(
     notification_id: str,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:write")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Idempotent: marking an already-read notification leaves its original
@@ -46,7 +46,7 @@ def mark_notification_read(
 
 @router.post("/notifications/read-all", status_code=status.HTTP_200_OK)
 def mark_all_notifications_read(
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:write")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Clears the badge in one UPDATE; returns how many rows it touched."""

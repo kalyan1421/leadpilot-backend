@@ -24,7 +24,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_role
+from app.api.auth import require_permission
 from app.database import get_db
 from app.models import User
 from app.services import telecallers
@@ -48,7 +48,7 @@ def get_telecaller_performance(
     start: Optional[str] = None,
     end: Optional[str] = None,
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """`start`/`end` (YYYY-MM-DD, inclusive) scope the call-derived figures to
@@ -61,7 +61,7 @@ def get_telecaller_performance(
 @router.get("/telecallers/status", status_code=status.HTTP_200_OK)
 def get_team_status(
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Team Health board — one row per telecaller with a derived
@@ -72,7 +72,7 @@ def get_team_status(
 
 @router.get("/coaching/queue", status_code=status.HTTP_200_OK)
 def get_coaching_queue(
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Read-only recommendation queue over the trailing 14 days of scored
@@ -86,7 +86,7 @@ def get_telecaller_performance_detail(
     start: Optional[str] = None,
     end: Optional[str] = None,
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """`start`/`end` (YYYY-MM-DD, inclusive) scope calls, best/needs-review and
@@ -104,7 +104,7 @@ def get_telecaller_call_log(
     end: Optional[str] = None,
     skip: int = 0,
     limit: int = 50,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Paginated call log — the "View all" destination for the detail page's

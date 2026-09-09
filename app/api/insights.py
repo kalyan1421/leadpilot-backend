@@ -25,7 +25,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_role
+from app.api.auth import require_permission
 from app.database import get_db
 from app.models import User
 from app.services import insights, reports
@@ -49,7 +49,7 @@ def get_dashboard_snapshot(
     start: Optional[str] = None,
     end: Optional[str] = None,
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """`start`/`end` (YYYY-MM-DD, inclusive) scope the new-lead and call
@@ -62,7 +62,7 @@ def get_dashboard_snapshot(
 @router.get("/dashboard/revenue", status_code=status.HTTP_200_OK)
 def get_dashboard_revenue(
     range_days: int = Query(30, alias="range"),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Daily revenue series over 1/7/30/90 days plus the month-to-date totals."""
@@ -71,7 +71,7 @@ def get_dashboard_revenue(
 
 @router.get("/dashboard/goal", status_code=status.HTTP_200_OK)
 def get_dashboard_goal(
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Month-to-date progress against the org's monthly revenue target."""
@@ -80,7 +80,7 @@ def get_dashboard_goal(
 
 @router.get("/dashboard/activity", status_code=status.HTTP_200_OK)
 def get_dashboard_activity(
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """The eight most recent real events — closes, high-score leads, idle
@@ -91,7 +91,7 @@ def get_dashboard_activity(
 @router.get("/leads/quality", status_code=status.HTTP_200_OK)
 def get_leads_quality(
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Verdict mix, per-source volume and the source × outcome cross-tab."""
@@ -101,7 +101,7 @@ def get_leads_quality(
 @router.get("/leads/score-distribution", status_code=status.HTTP_200_OK)
 def get_score_distribution(
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Latest BANT score per contact in the PRD's 5 bands, with the close rate
@@ -111,7 +111,7 @@ def get_score_distribution(
 
 @router.get("/leads/ageing", status_code=status.HTTP_200_OK)
 def get_leads_ageing(
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Open leads bucketed by days-since-last-update, stalest first (PRD
@@ -121,7 +121,7 @@ def get_leads_ageing(
 
 @router.get("/leads/wastage", status_code=status.HTTP_200_OK)
 def get_leads_wastage(
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Leads nobody has ever called, aged past the org's `wastage_days`."""
@@ -130,7 +130,7 @@ def get_leads_wastage(
 
 @router.get("/leads/zombie", status_code=status.HTTP_200_OK)
 def get_leads_zombie(
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Leads stalled mid-pipeline past the org's `zombie_days`."""
@@ -140,7 +140,7 @@ def get_leads_zombie(
 @router.get("/insights", status_code=status.HTTP_200_OK)
 def get_insights(
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """The rule-based AI Insights feed, each rule against the org's own
@@ -152,7 +152,7 @@ def get_insights(
 def get_report_preview(
     report_type: str,
     days: int = _DAYS,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """A read-only preview of one of the four founder reports, assembled from

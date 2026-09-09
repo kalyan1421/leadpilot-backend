@@ -25,7 +25,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.api.auth import get_current_user, require_role
+from app.api.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models import User
 from app.services import leads_board
@@ -39,7 +39,7 @@ router = APIRouter()
 def get_leads_board(
     limit: int = Query(BOARD_DEFAULT_LIMIT, ge=1, le=BOARD_MAX_LIMIT),
     offset: int = Query(0, ge=0),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ):
     """The kanban board. Paginated (`limit`/`offset`, oldest first) with a
@@ -52,7 +52,7 @@ def get_leads_board(
 def update_lead_stage(
     lead_id: str,
     body: Dict[str, Any],
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:write")),
     db: Session = Depends(get_db),
 ):
     """Founder/admin only. Web-only: the Flutter app addresses leads by
@@ -95,7 +95,7 @@ def set_lead_client_by_contact(
 def list_archived_leads(
     limit: int = Query(BOARD_DEFAULT_LIMIT, ge=1, le=BOARD_MAX_LIMIT),
     offset: int = Query(0, ge=0),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:read")),
     db: Session = Depends(get_db),
 ):
     """The archive bin — what restore_lead is reachable from. Registered
@@ -135,7 +135,7 @@ def delete_lead(
         False,
         description="Physically delete the lead row instead of archiving it. Irreversible.",
     ),
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:write")),
     db: Session = Depends(get_db),
 ):
     """Remove a lead from the pipeline. Founder/admin only.
@@ -155,7 +155,7 @@ def delete_lead(
 @router.post("/leads/{lead_id}/restore", status_code=status.HTTP_200_OK)
 def restore_lead(
     lead_id: str,
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:write")),
     db: Session = Depends(get_db),
 ):
     """Undo an archive: the lead returns at the stage it was archived from,
@@ -167,7 +167,7 @@ def restore_lead(
 def update_lead_details(
     lead_id: str,
     body: Dict[str, Any],
-    current_user: User = Depends(require_role("founder", "admin")),
+    current_user: User = Depends(require_permission("dashboard:write")),
     db: Session = Depends(get_db),
 ):
     """Edits the lead's own fields (name/phone/reason/source/owner/deal value)

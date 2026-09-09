@@ -280,3 +280,61 @@ def test_sync_handler_runs_off_the_event_loop_with_the_tenant(client):
         assert client.get("/_w2/sync-probe", headers=headers).json() == {"org": org_id, "on_loop": False}
     finally:
         app.router.routes[:] = [r for r in app.router.routes if getattr(r, "path", "") != "/_w2/sync-probe"]
+
+
+# ---------------------------------------------------------------------------
+# 6. The dashboard gates, switched from require_role to require_permission
+#    after the auth and dashboard branches merged.
+# ---------------------------------------------------------------------------
+
+DASHBOARD_READS = [
+    "/api/leads/board",
+    "/api/leads/archived",
+    "/api/telecallers/performance",
+    "/api/telecallers/status",
+    "/api/coaching/queue",
+    "/api/dashboard/snapshot",
+    "/api/dashboard/revenue",
+    "/api/dashboard/goal",
+    "/api/dashboard/activity",
+    "/api/leads/quality",
+    "/api/leads/score-distribution",
+    "/api/leads/ageing",
+    "/api/leads/wastage",
+    "/api/leads/zombie",
+    "/api/insights",
+    "/api/reports/preview?report_type=weekly_summary",
+    "/api/notifications",
+]
+
+
+@pytest.mark.parametrize("path", DASHBOARD_READS)
+def test_ad_manager_can_read_the_dashboard(client, org, path):
+    """`dashboard:read` is in the ad_manager row of the matrix, so every
+    founder read surface answers rather than 403s. This is the one place the
+    switch from require_role widened access on purpose."""
+    res = client.get(path, headers=org["ad_manager"])
+    assert res.status_code == 200, (path, res.status_code, res.text)
+
+
+@pytest.mark.parametrize("path", DASHBOARD_READS)
+def test_telecaller_still_cannot_read_the_dashboard(client, org, path):
+    res = client.get(path, headers=org["telecaller"])
+    assert res.status_code == 403, (path, res.status_code, res.text)
+
+
+def test_ad_manager_cannot_write_through_the_dashboard(client, org):
+    """`dashboard:write` is NOT in the ad_manager row: it sees the numbers and
+    changes nothing."""
+    writes = [
+        ("post", "/api/notifications/read-all", None),
+        ("patch", "/api/leads/does-not-exist/stage", {"pipeline_stage": "Contacted"}),
+        ("delete", "/api/leads/does-not-exist", None),
+        ("post", "/api/leads/does-not-exist/restore", None),
+        ("patch", "/api/leads/does-not-exist/details", {"name": "X"}),
+    ]
+    for method, path, body in writes:
+        kwargs = {"json": body} if body is not None else {}
+        res = getattr(client, method)(path, headers=org["ad_manager"], **kwargs)
+        assert res.status_code == 403, (path, res.status_code, res.text)
+        assert res.json()["detail"] == "Insufficient permissions"
