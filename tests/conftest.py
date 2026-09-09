@@ -33,6 +33,19 @@ def _pin_reasoning_provider(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _pin_scoring_mode_llm(monkeypatch):
+    """Phase 5 made `facts` the production default for SCORING_MODE (Stage A
+    extraction + app.ai.rubric). The analyzer tests written before that stub
+    `sarvam_extract` with a direct-scoring payload keyed on
+    `tool_name == "record_analysis"` and assert behaviours that only exist on
+    that path (verdict passthrough, missing-verdict fallback, evidence turns
+    copied from the payload). They are llm-mode tests by construction, so the
+    suite pins llm here; tests for the facts path set SCORING_MODE=facts
+    themselves (tests/test_w2_ai_*.py)."""
+    monkeypatch.setenv("SCORING_MODE", "llm")
+
+
+@pytest.fixture(autouse=True)
 def _block_live_gemini_calls(monkeypatch):
     """No test may reach the real Gemini API — the counterpart to the Sarvam
     block below. Added when `gemini` became the default provider: without it a
@@ -83,6 +96,22 @@ def _isolate_ai_gateway(monkeypatch):
     tracing.reset_for_tests()
     yield
     gateway.reset_resilience_state()
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_memory_ledger(request, monkeypatch):
+    """Phase 5: `build_memory_bubble` reads the lead's fact ledger through its
+    own short-lived `SessionLocal()` when the caller passes no session — the
+    right thing in production, and a read of the REAL configured database
+    from any test that does not use `db_session` (which is what swaps
+    SessionLocal for the in-memory engine). Tests without `db_session` get
+    the legacy analyses path; tests with it exercise the ledger for real."""
+    if "db_session" in request.fixturenames:
+        return
+    from app.utils import memory_bubble
+
+    monkeypatch.setattr(memory_bubble.MemoryBubbleBuilder, "_ledger_rows",
+                        staticmethod(lambda calls, *, db=None, lead_id=None: []))
 
 
 @pytest.fixture(autouse=True)

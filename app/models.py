@@ -127,6 +127,7 @@ class AudioCall(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
     transcript = Column(JSON, nullable=False)
+    transcript_en = Column(JSON, nullable=True)  # once-persisted English translation ({turns:[...+content_translated], ...}); see app/utils/translation.py
     audio_file_url = Column(Text, nullable=False)
     processed_data = Column(JSON, nullable=True)
     # SHA-256 of the uploaded audio bytes — lets /upload detect a retry/double-tap
@@ -728,3 +729,4 @@ class ClientVisitService(Base):
 from app.models_llm import LlmGeneration  # noqa: E402,F401
 
 from app.models_auth import RefreshToken  # noqa: E402,F401
+from app.models_facts import LeadFact  # noqa: E402,F401

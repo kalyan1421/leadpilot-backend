@@ -79,6 +79,42 @@ So you can see *when* a call turned around — or went cold.
 
 ---
 
+## 🧮 How a grade is actually decided (and why it doesn't wobble)
+
+The AI is **never asked for a number**. It is only asked things it can point at:
+
+```
+   "Did they talk about budget?"        →  yes, "₹2 lakh", said at turn 14
+   "Did the rep ask an open question?"  →  yes, turns 3, 9 and 21
+   "Did the customer promise anything?" →  yes, "I'll visit Saturday", turn 27
+```
+
+Those answers are the **facts**. The grade is then plain arithmetic over them — a fixed
+rulebook, the same one every time, written down in code rather than left to the AI's mood:
+
+> *budget mentioned vaguely = 8 · stated outright = 16 · **confirmed by the customer themselves = 25***
+
+So the **same call always gets the same grade**. Earlier, when the AI was asked
+"score budget out of 25" directly, the same recording could come back 36, 75 and 58 on
+three tries — the sort of wobble that makes a coaching number useless. Asking for facts
+and doing the maths ourselves is what fixed it.
+
+It also means anyone can **argue with the rulebook** — it is a short table in
+`SCORING_SPEC.md`, not a black box — and changing it re-grades old calls instantly,
+without re-listening to anything.
+
+---
+
+## 🗂️ The lead remembers, it doesn't re-imagine
+
+Every fact the AI records is **filed against the customer**, with the call and the exact
+moment it came from. A later call can **update** a fact (budget went from "around ₹2L" to
+"₹5L confirmed") — but the old one is never quietly erased, just marked superseded. So the
+lead's history builds up instead of being re-guessed from scratch after every call, and you
+can always ask *"why do we think this?"* and get a real answer.
+
+---
+
 ## 🧾 The best part: **every grade comes with proof**
 
 LeadPilot never just says *"you scored 14/20."* It's like a teacher who **circles the exact sentence**:
@@ -125,6 +161,6 @@ The rep sees, in 5 seconds: *good lead, your closing needs work, send the brochu
 ### In one line:
 **LeadPilot turns a call into a simple report card — with the receipts. 🧾**
 
-*Want the technical version (the exact AI instructions + how to test it)? See `SCORING_SPEC.md`.*
+*Want the technical version (the exact AI instructions, the full rulebook, and how to test it)? See `SCORING_SPEC.md`.*
 
 </div>
