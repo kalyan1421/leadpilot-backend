@@ -250,8 +250,45 @@ class LeadAnalysis(Base):
     status = Column(String(20), default="pending", index=True)   # pending / processing / completed / not_relevant / failed
     error = Column(Text, nullable=True)
 
+    # Typed projection of the JSON blobs above (Phase 4, migration hh7a8b9c0d1e)
+    # so every dashboard aggregate can be a SQL aggregate over
+    # `WHERE org_id = ? AND status = 'completed'`. Derived by
+    # app.services.analysis.columns_from_payload and written alongside the
+    # blobs on every persist; backfilled from the blobs once by the migration.
+    # ALL of these are NULL on a failed analysis — a failure carries no score.
+    from sqlalchemy import Numeric as _Numeric  # local: the class body is this phase's only edit here  # noqa: E402
+
+    verdict = Column(String(20), nullable=True, index=True)          # = lead_verdict
+    bant_total = Column(Integer, nullable=True)                      # = round(bant_score)
+    budget_score = Column(Integer, nullable=True)                    # bant_breakdown.<axis>.score
+    authority_score = Column(Integer, nullable=True)
+    need_score = Column(Integer, nullable=True)
+    timeline_score = Column(Integer, nullable=True)
+    agent_total = Column(Integer, nullable=True)                     # agent_debrief.total_score
+    opening_score = Column(Integer, nullable=True)                   # agent_debrief.<dim>_score
+    discovery_score = Column(Integer, nullable=True)
+    pitch_score = Column(Integer, nullable=True)
+    objection_handling_score = Column(Integer, nullable=True)
+    closing_score = Column(Integer, nullable=True)
+    punctuality_score = Column(Integer, nullable=True)
+    sentiment_mean = Column(Float, nullable=True)                    # mean of sentiment_arc[].score
+    # Attribution, from the llm_generations ledger rows of the run that
+    # produced this analysis (None when the ledger is off).
+    model = Column(String(80), nullable=True)
+    provider = Column(String(20), nullable=True)
+    prompt_version = Column(String(20), nullable=True)
+    rubric_version = Column(String(20), nullable=True)
+    prompt_tokens = Column(Integer, nullable=True)
+    completion_tokens = Column(Integer, nullable=True)
+    cost_inr = Column(_Numeric(10, 4), nullable=True)
+    latency_ms = Column(Integer, nullable=True)
+    del _Numeric  # not a mapped attribute
+
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    # The dashboard aggregates read "this org's completed analyses".
+    __table_args__ = (Index("ix_lead_analysis_org_status", "org_id", "status"),)
 
     call = relationship("AudioCall", back_populates="lead_analysis")
 

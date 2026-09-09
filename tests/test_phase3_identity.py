@@ -22,7 +22,7 @@ import sqlalchemy as sa
 
 import app.utils.sarvam as sarvam
 from app.models import AudioCall, Lead, Organization
-from app.utils.local_storage import local_storage_manager
+from app.storage import backend_for_scheme
 from app.utils.memory_bubble import contact_key_from_call_id
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,7 +70,7 @@ def _call(db, org_id, call_id, lead_id=None):
 # --------------------------------------------------------------------------
 
 def test_upload_links_the_new_call_to_its_lead(client, db_session, monkeypatch, tmp_path):
-    monkeypatch.setattr(local_storage_manager, "storage_path", str(tmp_path))
+    monkeypatch.setattr(backend_for_scheme("local"), "storage_path", str(tmp_path))
     os.makedirs(str(tmp_path), exist_ok=True)
     res = client.post(
         "/api/auth/register",

@@ -1,17 +1,17 @@
 """The three pipeline tasks.
 
-Each is a thin wrapper: the orchestration bodies still live in app.api.calls
-(`_process_uploaded_recording`, `_rebuild_memory_async`, `_precall_brief_job`)
-and are imported lazily inside the task, because calls.py imports this module
-to enqueue. Moving those bodies out of the router is Phase 4 (services).
+Each is a thin wrapper over a service task body (app.services.pipeline /
+app.services.memory), imported lazily inside the task because those modules
+import this one to enqueue. The bodies own their sessions and set the tenant
+(app.db.tenancy) from the call's org, so a worker can run with
+TENANCY_STRICT=1.
 
 Job rows. `processing_jobs` is the user-visible status projection and is keyed
 by `call_id` — one row per recording's pipeline. Memory rebuilds and briefs
-had no row at all before Phase 1 (they ran on daemon threads and vanished on
-any redeploy). They get their own rows now, under a synthetic key so they
-never disturb the recording's own row: a memory rebuild that fails must not
-flip a successfully analysed call back to "failed", and the mobile stepper
-polls the call's row. The key scheme is
+get their own rows under a synthetic key so they never disturb the
+recording's own row: a memory rebuild that fails must not flip a successfully
+analysed call back to "failed", and the mobile stepper polls the call's row.
+The key scheme is
 
     <call_id>                         the recording pipeline (unchanged)
     memory:<call_id>                  memory-bubble rebuild triggered by that call
@@ -23,11 +23,11 @@ column on ProcessingJob (app/models.py — outside this phase's ownership).
 
 Retries. `autoretry_for=(Exception,)` covers INFRASTRUCTURE failures only —
 the broker delivering to a worker whose DB is unreachable, a bug that
-escapes. The orchestration bodies already record their own domain failures
-("transcription produced 0 turns", "analyzer returned None") on the job row
-and return normally, and those must NOT be retried blindly: each is a paid
-provider call, and "no speech detected" does not get better on the third go.
-Startup recovery re-dispatches those under `max_attempts`, as before.
+escapes. The bodies record their own domain failures ("transcription
+produced 0 turns", "analysis failed: ...") on the job row and return
+normally, and those must NOT be retried blindly: each is a paid provider
+call, and "no speech detected" does not get better on the third go. Startup
+recovery re-dispatches those under `max_attempts`, as before.
 """
 
 import logging
@@ -62,23 +62,23 @@ _RETRY = dict(
 def process_recording(self, call_id: str, audio_path: str) -> None:
     """Transcribe -> analyse -> mark done, then enqueue the memory rebuild.
 
-    Idempotent: `_process_uploaded_recording` short-circuits to "done" when a
-    completed LeadAnalysis already exists, so an at-least-once redelivery
-    never re-bills STT/LLM for a finished call. Stage transitions on the job
-    row are written by the orchestrator itself; this wrapper only records the
-    terminal failure when every retry is spent, so the row never shows
-    "running" for a task the worker gave up on.
+    Idempotent: `run_pipeline` short-circuits to "done" when a completed
+    LeadAnalysis already exists, so an at-least-once redelivery never re-bills
+    STT/LLM for a finished call. Stage transitions on the job row are written
+    by the pipeline itself; this wrapper only records the terminal failure
+    when every retry is spent, so the row never shows "running" for a task
+    the worker gave up on.
     """
-    from app.api import calls
+    from app.services import pipeline
 
     attempt = self.request.retries + 1
     logger.info("task=process_recording start call_id=%s attempt=%d/%d", call_id, attempt, self.max_retries + 1)
     try:
-        calls._process_uploaded_recording(call_id, audio_path)
+        pipeline.run_pipeline(call_id, audio_path)
     except Exception as e:
         logger.error("task=process_recording error call_id=%s attempt=%d: %s", call_id, attempt, e, exc_info=True)
         if self.request.retries >= self.max_retries:
-            calls._set_job(call_id, stage="failed", status="failed", error=f"worker: {e}"[:500])
+            pipeline.set_job(call_id, stage="failed", status="failed", error=f"worker: {e}"[:500])
         raise
     logger.info("task=process_recording finish call_id=%s", call_id)
 
@@ -90,7 +90,7 @@ def rebuild_memory(self, call_id: str, org_id: Optional[str] = None) -> bool:
     Bookkeeping for the contact's FUTURE calls — the recording's own row is
     already "done" by the time this runs, and stays so whatever happens here.
     """
-    from app.api import calls
+    from app.services import memory, pipeline
 
     key = memory_job_key(call_id)
     attempt = self.request.retries + 1
@@ -98,18 +98,18 @@ def rebuild_memory(self, call_id: str, org_id: Optional[str] = None) -> bool:
     # inc_attempt so startup recovery's `attempts < max_attempts` cap applies
     # to a rebuild that keeps failing (LLM credits gone) the same way it does
     # to the recording pipeline.
-    calls._set_job(key, stage="memory", status="running", org_id=org_id, inc_attempt=True)
+    pipeline.set_job(key, stage="memory", status="running", org_id=org_id, inc_attempt=True)
     try:
-        ok = calls._rebuild_memory_async(call_id, org_id)
+        ok = memory.rebuild_memory_job(call_id, org_id)
     except Exception as e:
         logger.error("task=rebuild_memory error call_id=%s: %s", call_id, e, exc_info=True)
-        calls._set_job(key, stage="memory", status="failed", error=f"worker: {e}"[:500])
+        pipeline.set_job(key, stage="memory", status="failed", error=f"worker: {e}"[:500])
         raise
     if ok:
-        calls._set_job(key, stage="memory", status="done", clear_error=True)
+        pipeline.set_job(key, stage="memory", status="done", clear_error=True)
         logger.info("task=rebuild_memory finish call_id=%s", call_id)
     else:
-        calls._set_job(key, stage="memory", status="failed", error="memory rebuild failed (see logs)")
+        pipeline.set_job(key, stage="memory", status="failed", error="memory rebuild failed (see logs)")
         logger.warning("task=rebuild_memory failed call_id=%s", call_id)
     return ok
 
@@ -124,27 +124,27 @@ def build_precall_brief(
 ) -> bool:
     """Generate and cache a contact's pre-call brief (one ~60-90s LLM call).
 
-    Lazy and on demand: `_schedule_precall_brief` holds the per-contact
+    Lazy and on demand: `memory.schedule_precall_brief` holds the per-contact
     in-flight lock and failure cooldown (app.workers.locks); the body releases
     them. Not replayed by startup recovery — the next lead-detail open
     re-schedules it if it is still missing.
     """
-    from app.api import calls
+    from app.services import memory, pipeline
 
     key = brief_job_key(org_id, contact_key)
     attempt = self.request.retries + 1
     logger.info("task=build_precall_brief start contact=%s org=%s attempt=%d", contact_key, org_id, attempt)
-    calls._set_job(key, stage="brief", status="running", org_id=org_id)
+    pipeline.set_job(key, stage="brief", status="running", org_id=org_id)
     try:
-        ok = calls._precall_brief_job(org_id, contact_key, display_name, intent_bucket)
+        ok = memory.precall_brief_job(org_id, contact_key, display_name, intent_bucket)
     except Exception as e:
         logger.error("task=build_precall_brief error contact=%s: %s", contact_key, e, exc_info=True)
-        calls._set_job(key, stage="brief", status="failed", error=f"worker: {e}"[:500])
+        pipeline.set_job(key, stage="brief", status="failed", error=f"worker: {e}"[:500])
         raise
     if ok:
-        calls._set_job(key, stage="brief", status="done", clear_error=True)
+        pipeline.set_job(key, stage="brief", status="done", clear_error=True)
         logger.info("task=build_precall_brief finish contact=%s", contact_key)
     else:
-        calls._set_job(key, stage="brief", status="failed", error="brief generation failed (see logs)")
+        pipeline.set_job(key, stage="brief", status="failed", error="brief generation failed (see logs)")
         logger.warning("task=build_precall_brief failed contact=%s", contact_key)
     return ok

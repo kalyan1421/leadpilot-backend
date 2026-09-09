@@ -47,7 +47,7 @@ def test_founder_creating_a_lead_pushes_the_auto_assigned_telecaller(client, db_
     founder_headers = {"Authorization": f"Bearer {founder['access_token']}"}
     telecaller, _ = _add_telecaller(db_session, org_id)
 
-    with patch("app.api.calls.send_push_to_user") as mock_push:
+    with patch("app.services.leads_intel.send_push_to_user") as mock_push:
         res = client.post(
             "/api/leads",
             json={"name": "Neha Gupta", "phone": "9000000001"},
@@ -63,7 +63,7 @@ def test_telecaller_creating_their_own_lead_does_not_push_to_themselves(client, 
     org_id = founder["user"]["org_id"]
     _telecaller, tc_headers = _add_telecaller(db_session, org_id)
 
-    with patch("app.api.calls.send_push_to_user") as mock_push:
+    with patch("app.services.leads_intel.send_push_to_user") as mock_push:
         res = client.post(
             "/api/leads",
             json={"name": "Rahul Verma", "phone": "9000000002"},

@@ -15,9 +15,9 @@ import tempfile
 import pytest
 from storage3.exceptions import StorageApiError
 
-import app.api.calls as calls_api
 import app.storage as storage
 from app.models import AudioCall
+from app.services import calls as calls_service
 from app.storage import (
     AudioNotFound,
     Storage,
@@ -481,10 +481,10 @@ def test_signed_audio_url_helper_never_raises(use_fake_supabase):
         def __init__(self, url):
             self.audio_file_url = url
 
-    assert calls_api._signed_audio_url(_Row(None)) is None
-    assert calls_api._signed_audio_url(_Row("https://x.s3.amazonaws.com/k")) is None
-    assert calls_api._signed_audio_url(_Row("weird://k")) is None
-    assert calls_api._signed_audio_url(_Row("supabase://calls/c/audio.mp3")).startswith("https://fake.supabase.co/")
+    assert calls_service.signed_audio_url(_Row(None)) is None
+    assert calls_service.signed_audio_url(_Row("https://x.s3.amazonaws.com/k")) is None
+    assert calls_service.signed_audio_url(_Row("weird://k")) is None
+    assert calls_service.signed_audio_url(_Row("supabase://calls/c/audio.mp3")).startswith("https://fake.supabase.co/")
 
 
 # ---------------------------------------------------------------- shims
@@ -500,7 +500,7 @@ def test_every_legacy_shim_name_is_importable():
     assert get_storage_manager() is local_storage_manager  # STORAGE_MODE=local in tests
     assert s3_manager is local_storage_manager
     assert supa_shim.supabase_storage_manager is None
-    assert calls_api.get_storage is storage.get_storage
+    assert calls_service.get_storage is storage.get_storage
 
 
 def test_legacy_manager_surface_over_local(tmp_path):

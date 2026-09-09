@@ -11,9 +11,10 @@ have 404'd purely on server config regardless of whether the file was
 actually reachable.
 """
 
-import app.api.calls as calls_api
+from app.config import settings
 from app.models import AudioCall
-from app.utils.local_storage import local_storage_manager
+from app.services import calls as calls_service
+from app.storage import backend_for_scheme
 
 
 def _register_founder(client, email="founder@example.com", org_name="Acme"):
@@ -26,18 +27,14 @@ def _register_founder(client, email="founder@example.com", org_name="Acme"):
 
 
 def _redirect_local_storage(monkeypatch, tmp_path):
-    monkeypatch.setattr(local_storage_manager, "storage_path", str(tmp_path))
+    monkeypatch.setattr(backend_for_scheme("local"), "storage_path", str(tmp_path))
 
 
 def _seed_call_with_real_local_file(db_session, org_id, call_id, audio_bytes=b"ID3fake mp3 bytes"):
     """Writes a real file into (the redirected) local storage via the same
-    manager the app uses, then a matching AudioCall row — mirroring what the
+    backend the app uses, then a matching AudioCall row — mirroring what the
     upload endpoint does, without going through it."""
-    import tempfile
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-    tmp.write(audio_bytes)
-    tmp.close()
-    audio_url = local_storage_manager.save_audio_file(tmp.name, call_id)
+    audio_url = backend_for_scheme("local").put(call_id, audio_bytes, ext="mp3", content_type="audio/mpeg")
     assert audio_url and audio_url.startswith("local://")
 
     db_session.add(AudioCall(
@@ -69,8 +66,8 @@ def test_serves_a_local_row_even_when_server_is_configured_for_supabase_mode(
             "backend for a local:// row — dispatch is by URL scheme"
         )
 
-    monkeypatch.setattr(calls_api, "get_storage", _exploding_get_storage)
-    monkeypatch.setattr(calls_api.settings, "storage_mode", "supabase")
+    monkeypatch.setattr(calls_service, "get_storage", _exploding_get_storage)
+    monkeypatch.setattr(settings, "storage_mode", "supabase")
 
     res = client.get(f"/api/calls/{call_id}/audio", headers={"Authorization": f"Bearer {token}"})
 
@@ -92,7 +89,7 @@ def test_orphaned_local_row_404s_with_the_specific_unreachable_message(
     token, org_id = founder["access_token"], founder["user"]["org_id"]
 
     call_id = "call_orphaned_0002"
-    # Never actually saved via local_storage_manager — the file does not exist
+    # Never actually saved via the local backend — the file does not exist
     # anywhere under the (redirected, empty) storage_path.
     db_session.add(AudioCall(
         call_id=call_id, org_id=org_id, transcript={"turns": []},

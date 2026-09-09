@@ -18,9 +18,13 @@ job that dies with the process is lost, and nothing is retried across a
 restart except by `recover_stuck_jobs()`.
 """
 
+import importlib
+import logging
 import os
 
 from celery import Celery
+
+logger = logging.getLogger(__name__)
 
 
 def _broker_url() -> str:
@@ -96,3 +100,29 @@ if not BROKER_URL:
 def is_eager() -> bool:
     """True when tasks run in-process (no broker configured)."""
     return bool(celery_app.conf.task_always_eager)
+
+
+# Task modules landing in parallel branches (AI: translation persistence;
+# ops: maintenance sweeps). `imports=` above lists only the module that is
+# guaranteed to exist; these are registered when present so a merge in
+# either order boots, and a missing one is a logged warning at import time
+# rather than a worker that refuses to start.
+OPTIONAL_TASK_MODULES = ("app.workers.tasks_ai", "app.workers.tasks_ops")
+
+
+def register_optional_task_modules() -> tuple:
+    """Import every module in OPTIONAL_TASK_MODULES that exists (their
+    `@celery_app.task` decorators register on import); returns the names
+    that loaded."""
+    loaded = []
+    for name in OPTIONAL_TASK_MODULES:
+        try:
+            importlib.import_module(name)
+        except ImportError as exc:
+            logger.warning("optional task module %s not registered: %s", name, exc)
+            continue
+        loaded.append(name)
+    return tuple(loaded)
+
+
+register_optional_task_modules()
