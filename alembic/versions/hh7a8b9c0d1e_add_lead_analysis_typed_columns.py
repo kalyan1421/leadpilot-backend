@@ -134,6 +134,8 @@ def _source_table() -> sa.Table:
         sa.column("lead_verdict", sa.String()),
         sa.column("sentiment_arc", sa.JSON()),
         sa.column("agent_debrief", sa.JSON()),
+        # The projection target, read only as the "already done" sentinel.
+        sa.column("verdict", sa.String()),
     )
 
 
@@ -156,7 +158,12 @@ def _backfill(connection) -> int:
         rows = connection.execute(
             sa.select(src.c.id, src.c.bant_score, src.c.bant_breakdown, src.c.lead_verdict,
                       src.c.sentiment_arc, src.c.agent_debrief)
-            .where(src.c.status.in_(BACKFILLED_STATUSES), src.c.id > after)
+            .where(src.c.status.in_(BACKFILLED_STATUSES), src.c.id > after,
+                   # Only rows this migration has not projected yet. Without
+                   # this a re-run would rewrite rows the application has since
+                   # scored, and blank their rubric_version — the blobs carry
+                   # no rubric, so it is only ever written by the app.
+                   src.c.verdict.is_(None))
             .order_by(src.c.id)
             .limit(BATCH_SIZE)
         ).fetchall()
@@ -176,11 +183,28 @@ def _backfill(connection) -> int:
 
 
 def upgrade() -> None:
+    # Idempotent by necessity, like every recent migration here: app/main.py
+    # called Base.metadata.create_all() at startup for months, so on any
+    # database where the API booted with these models present the columns and
+    # indexes already exist while alembic_version does not know it. Production
+    # hit exactly this on 2026-09-07 (DuplicateTable on org_services), and CI
+    # reproduces the same shape on purpose.
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    existing_columns = {c["name"] for c in inspector.get_columns("lead_analysis")}
+    existing_indexes = {i["name"] for i in inspector.get_indexes("lead_analysis")}
+
     for column in new_columns():
-        op.add_column("lead_analysis", column)
-    op.create_index("ix_lead_analysis_verdict", "lead_analysis", ["verdict"])
-    op.create_index("ix_lead_analysis_org_status", "lead_analysis", ["org_id", "status"])
-    _backfill(op.get_bind())
+        if column.name not in existing_columns:
+            op.add_column("lead_analysis", column)
+    if "ix_lead_analysis_verdict" not in existing_indexes:
+        op.create_index("ix_lead_analysis_verdict", "lead_analysis", ["verdict"])
+    if "ix_lead_analysis_org_status" not in existing_indexes:
+        op.create_index("ix_lead_analysis_org_status", "lead_analysis", ["org_id", "status"])
+
+    # Safe whether the columns arrived here or via create_all: the backfill
+    # skips any row it has already projected (see _backfill).
+    _backfill(bind)
 
 
 def downgrade() -> None:

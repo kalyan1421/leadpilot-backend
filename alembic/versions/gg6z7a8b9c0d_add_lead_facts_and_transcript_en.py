@@ -19,7 +19,22 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("audio_calls", sa.Column("transcript_en", sa.JSON(), nullable=True))
+    # Idempotent by necessity, like every recent migration here: app/main.py
+    # called Base.metadata.create_all() at startup for months, so on any
+    # database where the API booted with these models present the table and
+    # column already exist while alembic_version does not know it. Production
+    # hit exactly this on 2026-09-07 (DuplicateTable on org_services), and CI
+    # reproduces the same shape on purpose. The two halves are guarded
+    # separately: a database can have one without the other.
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+
+    if "transcript_en" not in {c["name"] for c in inspector.get_columns("audio_calls")}:
+        op.add_column("audio_calls", sa.Column("transcript_en", sa.JSON(), nullable=True))
+
+    if "lead_facts" in inspector.get_table_names():
+        return
+
     op.create_table(
         "lead_facts",
         sa.Column("id", sa.String(length=255), primary_key=True),

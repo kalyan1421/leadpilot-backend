@@ -18,6 +18,16 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # Idempotent by necessity, like every recent migration here: app/main.py
+    # called Base.metadata.create_all() at startup for months, so on any
+    # database where the API booted with these models present the table exists
+    # while alembic_version does not know it. Production hit exactly this on
+    # 2026-09-07 (DuplicateTable on org_services), and CI reproduces the same
+    # shape on purpose. Same guard pattern as aa0t1u2v3w4x.
+    bind = op.get_bind()
+    if "refresh_tokens" in sa.inspect(bind).get_table_names():
+        return
+
     op.create_table(
         "refresh_tokens",
         sa.Column("id", sa.String(length=64), primary_key=True),
