@@ -298,14 +298,6 @@ def test_s3_mode_errors_clearly_at_first_use(monkeypatch):
     monkeypatch.setattr(storage.settings, "storage_mode", "s3")
     with pytest.raises(StorageBackendRemoved, match="removed in the Phase 4 storage refactor"):
         storage.get_storage()
-    from app.utils.s3 import get_storage_manager
-
-    with pytest.raises(StorageBackendRemoved):
-        get_storage_manager()
-    import app.utils.s3 as s3_shim
-
-    with pytest.raises(StorageBackendRemoved):
-        s3_shim.S3Manager
 
 
 def test_unknown_mode_is_rejected(monkeypatch):
@@ -485,63 +477,3 @@ def test_signed_audio_url_helper_never_raises(use_fake_supabase):
     assert calls_service.signed_audio_url(_Row("https://x.s3.amazonaws.com/k")) is None
     assert calls_service.signed_audio_url(_Row("weird://k")) is None
     assert calls_service.signed_audio_url(_Row("supabase://calls/c/audio.mp3")).startswith("https://fake.supabase.co/")
-
-
-# ---------------------------------------------------------------- shims
-
-
-def test_every_legacy_shim_name_is_importable():
-    from app.utils.local_storage import LocalStorageManager, local_storage_manager  # noqa: F401
-    from app.utils.supabase_storage import SupabaseStorageManager  # noqa: F401
-    import app.utils.supabase_storage as supa_shim
-    from app.utils.s3 import get_storage_manager, s3_manager  # noqa: F401
-
-    assert isinstance(local_storage_manager, LocalStorageManager)
-    assert get_storage_manager() is local_storage_manager  # STORAGE_MODE=local in tests
-    assert s3_manager is local_storage_manager
-    assert supa_shim.supabase_storage_manager is None
-    assert calls_service.get_storage is storage.get_storage
-
-
-def test_legacy_manager_surface_over_local(tmp_path):
-    from app.utils.local_storage import local_storage_manager
-
-    local_storage_manager.storage_path = str(tmp_path)  # what existing tests do to redirect storage
-    assert storage.backend_for_scheme("local").storage_path == str(tmp_path)
-
-    src = tmp_path / "in.bin"
-    src.write_bytes(b"#!AMR\n" + b"\x00" * 10)
-    url = local_storage_manager.save_audio_file(str(src), "call_legacy_0001")
-    assert url == "local://call_legacy_0001/audio.amr"
-    assert local_storage_manager.get_audio_file_path("call_legacy_0001") == str(
-        tmp_path / "calls" / "call_legacy_0001" / "audio.amr"
-    )
-    key = local_storage_manager.extract_s3_key_from_url(url)
-    assert key == "calls/call_legacy_0001/audio.amr"
-    assert local_storage_manager.file_exists(key)
-    assert local_storage_manager.download_audio_file(key).read().startswith(b"#!AMR")
-    assert local_storage_manager.download_audio_file(url).read().startswith(b"#!AMR")
-    assert local_storage_manager._get_content_type("amr") == "audio/amr"
-    assert local_storage_manager._detect_audio_format_from_headers(str(src)) == "amr"
-    assert local_storage_manager.bucket_name == "local"
-    assert local_storage_manager.save_audio_file(str(tmp_path / "missing"), "x") is None
-    assert local_storage_manager.get_audio_file_path("nope") is None
-    assert local_storage_manager.download_and_upload_audio(url, "call_legacy_0001") == url
-
-
-def test_legacy_manager_surface_over_supabase():
-    from app.utils.supabase_storage import SupabaseStorageManager
-
-    backend, bucket = _fake_supabase({"calls/c7/audio.mp3": b"ID3seven"})
-    manager = SupabaseStorageManager(backend)
-    assert manager.extract_s3_key_from_url("supabase://calls/c7/audio.mp3") == "calls/c7/audio.mp3"
-    assert manager.file_exists("calls/c7/audio.mp3")
-    assert manager.download_audio_file("calls/c7/audio.mp3").read() == b"ID3seven"
-    path = manager.get_audio_file_path("c7")
-    assert path and path.endswith(".mp3")
-    os.unlink(path)
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        tmp.write(b"RIFF\x00\x00\x00\x00WAVEfmt ")
-    assert manager.save_audio_file(tmp.name, "c8") == "supabase://calls/c8/audio.wav"
-    os.unlink(tmp.name)
-    assert manager.bucket_name == "test-bucket"

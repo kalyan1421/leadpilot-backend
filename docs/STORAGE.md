@@ -73,13 +73,14 @@ streaming endpoint when it is null.
 
 ## Legacy surface
 
-`app/storage/legacy.py` keeps the pre-Phase-4 manager API
-(`save_audio_file`, `get_audio_file_path`, `download_audio_file`, …) as a thin
-adapter, and `app/utils/{local_storage,supabase_storage,s3}.py` are
-deprecated re-export shims over it. They exist only so
-`upload_recording`/`_process_uploaded_recording` in `app/api/calls.py` and
-`scripts/{import_audio,retranscribe_all}.py` run unchanged; delete them when
-those call sites move to the protocol.
+Gone. `app/storage/legacy.py` and the `app/utils/{local_storage,
+supabase_storage,s3}.py` re-export shims held the pre-Phase-4 manager API
+(`save_audio_file`, `get_audio_file_path`, `download_audio_file`, …) alive
+for the four call sites that still used it. All four — upload and the
+pipeline in `app/services/{calls,pipeline}.py`, and
+`scripts/{import_audio,retranscribe_all}.py` — now use the protocol, so the
+adapter and the shims were deleted with them. `git log -- app/storage/legacy.py`
+has the old surface.
 
 ## Adding a backend
 
@@ -98,8 +99,4 @@ those call sites move to the protocol.
   from the header/detail payloads (and fall back to the streaming endpoint
   only when it is null), flip `download_audio` to redirect by default. Audio
   bytes then never pass through an API worker.
-- `upload_recording` and `_process_uploaded_recording` switch from the legacy
-  managers to `get_storage().put(...)` and `resolved_path(...)`; the latter
-  also closes the temp-file leak the audit flagged. Then `legacy.py` and the
-  three `app/utils` shims go.
 - `boto3` can be dropped from `requirements.txt` (nothing imports it now).
