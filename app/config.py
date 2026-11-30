@@ -3,7 +3,7 @@
 import os
 from typing import Optional
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # The built-in JWT secret is intentionally obvious so a misconfigured deploy is
@@ -17,7 +17,21 @@ class Settings(BaseSettings):
     
     # Database
     database_url: str = "postgresql://username:password@localhost:5432/voicesummary"
-    
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, v):
+        # The image ships psycopg2-binary only. Hosts and copy-pasted Supabase strings
+        # often use `postgres://` (rejected by SQLAlchemy 2) or `postgresql+psycopg://`
+        # (psycopg v3, not installed -> ModuleNotFoundError at alembic startup).
+        # Pin every Postgres URL to the psycopg2 driver so the env value can't pick one.
+        if isinstance(v, str):
+            v = v.strip()
+            for prefix in ("postgres://", "postgresql+psycopg://", "postgresql+psycopg3://"):
+                if v.startswith(prefix):
+                    return "postgresql+psycopg2://" + v[len(prefix):]
+        return v
+
     # S3 Configuration (optional — not needed when storage_mode=local)
     aws_access_key_id: str = "dummy"
     aws_secret_access_key: str = "dummy"
