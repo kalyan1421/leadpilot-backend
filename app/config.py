@@ -21,13 +21,18 @@ class Settings(BaseSettings):
     @field_validator("database_url", mode="before")
     @classmethod
     def _normalize_database_url(cls, v):
-        # The image ships psycopg2-binary only. Hosts and copy-pasted Supabase strings
-        # often use `postgres://` (rejected by SQLAlchemy 2) or `postgresql+psycopg://`
-        # (psycopg v3, not installed -> ModuleNotFoundError at alembic startup).
-        # Pin every Postgres URL to the psycopg2 driver so the env value can't pick one.
+        # The image ships psycopg2-binary only. Pin every Postgres URL to that driver
+        # explicitly: `postgres://` is rejected by SQLAlchemy 2, `postgresql+psycopg://`
+        # asks for psycopg v3, and since SQLAlchemy 2.1 even a bare `postgresql://`
+        # defaults to psycopg v3 -> ModuleNotFoundError: No module named 'psycopg'.
         if isinstance(v, str):
             v = v.strip()
-            for prefix in ("postgres://", "postgresql+psycopg://", "postgresql+psycopg3://"):
+            for prefix in (
+                "postgres://",
+                "postgresql://",
+                "postgresql+psycopg://",
+                "postgresql+psycopg3://",
+            ):
                 if v.startswith(prefix):
                     return "postgresql+psycopg2://" + v[len(prefix):]
         return v
