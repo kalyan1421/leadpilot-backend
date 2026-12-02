@@ -81,7 +81,10 @@ def list_sources(
         .order_by(LeadSource.created_at.desc())
         .all()
     )
-    return {"sources": [_serialize(r) for r in rows]}
+    # The address to share a sheet with, shown BEFORE any source exists so
+    # the connect form can say it up front.
+    return {"sources": [_serialize(r) for r in rows],
+            "service_account_email": google_sheets.service_account_email()}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -175,6 +178,23 @@ def delete_source(
     logger.info("lead_source.deleted id=%s org_id=%s by_user=%s",
                 source_id, current_user.org_id, current_user.id)
     return {"deleted": True, "id": source_id}
+
+
+@router.post("/preview", status_code=status.HTTP_200_OK)
+def preview_sheet(
+    payload: Dict[str, Any],
+    current_user: User = Depends(_founder),
+) -> Dict[str, Any]:
+    """Test a Google Sheet before connecting it: tabs, headers, sample rows
+    and a suggested column mapping. Saves nothing.
+    Body: {"config": {"spreadsheet_url": ..., "sheet_name"?: ..., "header_row"?: 1}}."""
+    try:
+        return google_sheets.preview(payload.get("config") or {})
+    except google_sheets.SheetsConfigError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    except Exception:
+        logger.exception("google_sheets.preview_failed org_id=%s", current_user.org_id)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail="Google didn't answer. Try again in a minute.")
 
 
 @router.post("/{source_id}/sync", status_code=status.HTTP_200_OK)

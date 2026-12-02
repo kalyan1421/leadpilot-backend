@@ -298,3 +298,50 @@ def test_plain_permission_denied_still_says_share_it():
 
     msg = _access_error(Res())
     assert "Share it with" in msg and "does not have permission" in msg
+
+
+def _fake_meta(_sid):
+    return {"title": "Velvo digital marketing sheet", "tabs": ["Velvo Leads Tracker", "Legend & Instructions"]}
+
+
+def _fake_rows(_sid, _range):
+    return [
+        ["S.No", "Business Name", "Contact Person", "Phone Number", "Comments"],
+        ["1", "Malik CPA", "Shahana", "972-836-8624", "Voice mail"],
+        ["2", "Legend Motorcars", "Greg", "972-272-7500"],
+    ]
+
+
+def test_preview_returns_tabs_headers_samples_and_a_suggested_map():
+    from app.services import google_sheets as gs
+
+    p = gs.preview({"spreadsheet_url": "https://docs.google.com/spreadsheets/d/abc123/edit",
+                    "sheet_name": "Velvo Leads Tracker"}, fetch=_fake_rows, fetch_meta=_fake_meta)
+
+    assert p["tabs"] == ["Velvo Leads Tracker", "Legend & Instructions"]
+    assert p["headers"] == ["S.No", "Business Name", "Contact Person", "Phone Number", "Comments"]
+    assert p["data_rows"] == 2
+    assert p["sample_rows"][1]["Comments"] == ""  # short row padded, not dropped
+    assert p["suggested_map"]["name"] == "Business Name"
+    assert p["suggested_map"]["phone"] == "Phone Number"
+
+
+def test_preview_names_the_real_tabs_when_the_tab_is_wrong():
+    import pytest
+
+    from app.services import google_sheets as gs
+
+    with pytest.raises(gs.SheetsConfigError) as exc:
+        gs.preview({"spreadsheet_url": "https://docs.google.com/spreadsheets/d/abc123/edit", "sheet_name": "Leads"},
+                   fetch=_fake_rows, fetch_meta=_fake_meta)
+    assert "Velvo Leads Tracker" in str(exc.value)
+
+
+def test_preview_endpoint_turns_config_errors_into_422(client):
+    f = client.post("/api/auth/register", json={
+        "org_name": "Velvo", "name": "F", "email": "f@example.com", "password": "FounderPass123!"}).json()
+    h = {"Authorization": f"Bearer {f['access_token']}"}
+
+    res = client.post("/api/lead-sources/preview", headers=h, json={"config": {}})
+
+    assert res.status_code == 422
