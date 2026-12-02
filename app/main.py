@@ -15,16 +15,25 @@ import app.database as app_database
 from app.ratelimit import limiter
 from app.api.admin_ai import router as admin_ai_router  # Phase 6: founder-facing AI cost/drift page
 from app.api.attendance import router as attendance_router
+from app.api.automation_rules import router as automation_rules_router
 from app.api.auth import router as auth_router
 from app.api.call_log import router as call_log_router
 from app.api.calls import router as calls_router
 from app.api.calls import intel_router
 from app.api.client_records import services_router, visits_router
 from app.api.dashboard import router as dashboard_router
+from app.api.dnd import router as dnd_router
+from app.api.ad_spend import router as ad_spend_router
+from app.api.ad_connections import router as ad_connections_router
+from app.api.files import public_router as files_public_router
+from app.api.files import router as files_router
 from app.api.follow_ups import router as follow_ups_router
+from app.api.ingest import router as ingest_router
 from app.api.lead_import import router as lead_import_router
+from app.api.lead_sources import router as lead_sources_router
 from app.api.team import router as team_router
 from app.api.telemetry import router as telemetry_router
+from app.api.whatsapp_templates import router as whatsapp_templates_router
 from app.config import settings
 
 # Configure logging
@@ -155,6 +164,22 @@ app.include_router(follow_ups_router)
 app.include_router(call_log_router)
 app.include_router(telemetry_router)
 app.include_router(admin_ai_router)  # /api/admin/ai/* — own prefix, no overlap with the routers above
+
+# P0/P1 routers. Every one of these deliberately mounts on a HYPHENATED or
+# distinct top-level prefix (/api/ingest, /api/lead-sources, /api/automation-rules,
+# /api/whatsapp-templates, /api/dnd) rather than under /api/leads/*. That side-steps
+# the registration-order shadowing described above entirely: none of them can
+# collide with dashboard_router's wildcard GET /leads/{lead_id}, so their position
+# here carries no hidden meaning and a future reorder cannot silently break them.
+app.include_router(ingest_router)
+app.include_router(lead_sources_router)
+app.include_router(automation_rules_router)
+app.include_router(whatsapp_templates_router)
+app.include_router(dnd_router)
+app.include_router(ad_spend_router)
+app.include_router(ad_connections_router)
+app.include_router(files_router)
+app.include_router(files_public_router)
 
 
 @app.on_event("startup")

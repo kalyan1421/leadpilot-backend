@@ -5,6 +5,9 @@
 #                      version keeps serving) so the container command is just
 #                      uvicorn — two instances can no longer race alembic.
 #   leadpilot-worker   Celery worker consuming every queue (app/workers).
+#   Scheduler (beat)   Runs INSIDE the web container when RUN_WORKER_IN_WEB=1
+#                      (scripts/start.sh, `worker -B`). Never add a second beat:
+#                      every sweep is locked, but each beat enqueues every job.
 #   leadpilot-redis    Render Key Value (Redis): Celery broker + result
 #                      backend, rate-limit counters, brief locks.
 #
@@ -32,6 +35,10 @@ envVarGroups:
         value: supabase              # local storage is not shared with the worker container
       - key: SUPABASE_STORAGE_BUCKET
         value: audio-calls
+      - key: INTEGRATION_SECRET_KEY    # Fernet key for R17 ad-platform tokens
+        sync: false
+      - key: PUBLIC_BASE_URL           # R13 tracked file links
+        sync: false
       - key: REASONING_PROVIDER
         value: gemini
       - key: DEBUG

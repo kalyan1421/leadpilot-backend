@@ -21,7 +21,7 @@ import re
 import uuid
 from datetime import datetime
 from io import BytesIO
-from typing import Any, BinaryIO, Dict, Iterator, List, Optional
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Tuple
 
 from fastapi import BackgroundTasks, HTTPException, UploadFile, status
 from sqlalchemy.exc import IntegrityError
@@ -268,12 +268,68 @@ def stream_length(stream) -> Optional[int]:
         return None
 
 
-def iter_stream(stream, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+_RANGE_RE = re.compile(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$", re.IGNORECASE)
+
+
+def parse_range(header: Optional[str], size: Optional[int]) -> Optional[Tuple[int, int]]:
+    """One `Range: bytes=` span resolved against `size`, as (first, last) inclusive.
+
+    Returns None — meaning "serve the whole object" — when there is no header,
+    when the size is unknown, and for anything we deliberately don't implement
+    (another unit, a malformed value, or a multi-range request, which RFC 9110
+    explicitly allows a server to answer with the full representation).
+
+    Raises 416 for a well-formed range that starts past the end of the object.
+    """
+    if not header or size is None:
+        return None
+    match = _RANGE_RE.match(header)
+    if not match:
+        return None
+    first, last = match.group(1), match.group(2)
+    if not first and not last:
+        return None
+    if not first:
+        # Suffix form `bytes=-N`: the final N bytes.
+        suffix = int(last)
+        if suffix <= 0:
+            return None
+        start, end = max(0, size - suffix), size - 1
+    else:
+        start = int(first)
+        end = size - 1 if not last else min(int(last), size - 1)
+    if start >= size or start > end:
+        raise HTTPException(
+            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+            detail="Requested range not satisfiable",
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+    return start, end
+
+
+def iter_stream(
+    stream,
+    chunk_size: int = 64 * 1024,
+    *,
+    start: int = 0,
+    end: Optional[int] = None,
+) -> Iterator[bytes]:
+    """The object's bytes, or just `[start, end]` inclusive for a 206. Closes
+    the stream either way."""
     with stream:
-        chunk = stream.read(chunk_size)
-        while chunk:
+        if start:
+            stream.seek(start)
+        remaining = None if end is None else end - start + 1
+        while True:
+            want = chunk_size if remaining is None else min(chunk_size, remaining)
+            if want <= 0:
+                return
+            chunk = stream.read(want)
+            if not chunk:
+                return
+            if remaining is not None:
+                remaining -= len(chunk)
             yield chunk
-            chunk = stream.read(chunk_size)
 
 
 def call_header(db: Session, call: AudioCall, current_user) -> Dict[str, Any]:

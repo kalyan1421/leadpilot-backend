@@ -12,7 +12,7 @@ carrying their phone number, calls, recordings and memory bubble.
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user, require_permission
 from app.database import get_db
+from app.services import appointments as appt
 from app.models import (
     ClientPackage,
     ClientVisit,
@@ -250,6 +251,9 @@ def _load_client_lead(db: Session, lead_id: str, current_user: User) -> Lead:
 def _visit_json(v: ClientVisit, user_names: Dict[str, str]) -> Dict[str, Any]:
     return {
         "id": v.id,
+        # R14: a row is either an attended visit or a booking. Always say which.
+        "status": v.status,
+        "scheduled_at": v.scheduled_at.isoformat() if v.scheduled_at else None,
         "visited_at": v.visited_at.isoformat() if v.visited_at else None,
         "amount": v.amount,
         "notes": v.notes,
@@ -290,13 +294,21 @@ def _package_json(p: ClientPackage, used: int) -> Dict[str, Any]:
 def _visits_payload(db: Session, lead: Lead) -> Dict[str, Any]:
     """A client's whole visit history, their packages, and the totals the
     Client tab shows."""
-    visits = (
+    rows = (
         db.query(ClientVisit)
         .filter(ClientVisit.lead_id == lead.id, ClientVisit.org_id == lead.org_id)
         .order_by(ClientVisit.visited_at.desc())
         .all()
     )
-    user_ids = {v.created_by for v in visits if v.created_by}
+    # R14 audit: history, money, first/last visit and package usage come from
+    # ATTENDED rows only. A booking is not history, carries no money, and must
+    # not push last_visit_at into the future (that would silence recall).
+    visits = [v for v in rows if v.status == appt.ATTENDED]
+    bookings = sorted(
+        (v for v in rows if v.status != appt.ATTENDED),
+        key=lambda v: v.scheduled_at or v.visited_at,
+    )
+    user_ids = {v.created_by for v in rows if v.created_by}
     user_names = (
         {u.id: u.name for u in db.query(User).filter(User.id.in_(user_ids))} if user_ids else {}
     )
@@ -319,6 +331,9 @@ def _visits_payload(db: Session, lead: Lead) -> Dict[str, Any]:
     return {
         "visits": [_visit_json(v, user_names) for v in visits],
         "visit_count": len(visits),
+        # Upcoming and closed-out bookings (scheduled, confirmed, no-show,
+        # cancelled), oldest first. Never counted in the figures below.
+        "appointments": [_visit_json(v, user_names) for v in bookings],
         "packages": [_package_json(p, used_by_package.get(p.id, 0)) for p in packages],
         # Real money received — deliberately NOT Lead.deal_value, which is a
         # single figure captured once at conversion and says nothing about
@@ -454,6 +469,7 @@ def create_visit(
         id=str(uuid.uuid4()),
         org_id=lead.org_id,
         lead_id=lead.id,
+        status=appt.ATTENDED,
         visited_at=_parse_visited_at(body.get("visited_at")),
         amount=_validated_price(body.get("amount"), field="amount"),
         notes=(body.get("notes") or "").strip() or None,
@@ -484,6 +500,23 @@ def update_visit(
     if visit is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Visit not found")
     lead = _load_client_lead(db, visit.lead_id, current_user)
+
+    if "status" in body:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Change a visit's status with POST /api/visits/{id}/status.",
+        )
+    if visit.status != appt.ATTENDED:
+        # A booking holds no money and no treatments until it is attended.
+        if "amount" in body or "services" in body or "visited_at" in body:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail="Mark this visit as attended before adding treatments or payment.",
+            )
+        if "scheduled_at" in body:
+            appt.reschedule(visit, appt.parse_when(body["scheduled_at"], "scheduled_at"))
+    elif "scheduled_at" in body:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="An attended visit can't be rescheduled.")
 
     if "visited_at" in body:
         visit.visited_at = _parse_visited_at(body["visited_at"])
@@ -522,6 +555,98 @@ def delete_visit(
         visit_id, lead.id, current_user.id,
     )
     return _visits_payload(db, lead)
+
+
+# ---------------------------------------------------------------------------
+# Appointments (R14)
+# ---------------------------------------------------------------------------
+
+@visits_router.post("/leads/{lead_id}/appointments", status_code=status.HTTP_201_CREATED)
+def book_appointment(
+    lead_id: str,
+    body: Dict[str, Any],
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Book a visit or meeting. Works for prospects, not only clients.
+    Body: {scheduled_at: ISO date-time, notes?}."""
+    lead = _load_client_lead(db, lead_id, current_user)
+    appt.book(
+        db, lead, current_user,
+        scheduled_at=appt.parse_when(body.get("scheduled_at"), "scheduled_at"),
+        notes=body.get("notes"),
+    )
+    db.commit()
+    return _visits_payload(db, lead)
+
+
+@visits_router.post("/visits/{visit_id}/status", status_code=status.HTTP_200_OK)
+def change_visit_status(
+    visit_id: str,
+    body: Dict[str, Any],
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Log the outcome of a booking: confirmed, attended, no_show, cancelled.
+
+    Marking attended is the ONE place a booking enters revenue: `amount` and
+    `services` are accepted only here and only for attended. Illegal moves
+    (e.g. cancelled -> attended) are a 409.
+    """
+    visit = (
+        db.query(ClientVisit)
+        .filter(ClientVisit.id == visit_id, ClientVisit.org_id == current_user.org_id)
+        .first()
+    )
+    if visit is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Visit not found")
+    lead = _load_client_lead(db, visit.lead_id, current_user)
+    target = str(body.get("status") or "").strip()
+    was = visit.status
+    if target != appt.ATTENDED and ("amount" in body or "services" in body):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Payment and treatments can only be recorded when marking a visit attended.",
+        )
+    visited_at = _parse_visited_at(body["visited_at"]) if body.get("visited_at") else None
+    appt.set_status(visit, lead, target, visited_at=visited_at)
+    if target == appt.ATTENDED and was != appt.ATTENDED:
+        visit.amount = _validated_price(body.get("amount"), field="amount")
+        _apply_services(db, visit, lead.org_id, body.get("services") or [], lead.id)
+    if "notes" in body:
+        visit.notes = (body["notes"] or "").strip() or None
+    db.commit()
+    logger.info("appointment.status visit_id=%s %s->%s by_user=%s", visit.id, was, visit.status, current_user.id)
+    return _visits_payload(db, lead)
+
+
+@visits_router.get("/appointments", status_code=status.HTTP_200_OK)
+def list_appointments(
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    mine: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Bookings in a date range, soonest first. Telecallers always get only
+    their own (leads they own or visits they booked); founders may pass
+    `mine=true`. `status_filter` is a comma list, e.g. `scheduled,confirmed`."""
+    from app.api.calls import _scoping_active
+
+    statuses = [s for s in (status_filter or "").split(",") if s] or None
+    if statuses and any(s not in appt.STATUSES for s in statuses):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unknown status in status_filter")
+    is_telecaller = (current_user.role or "") == "telecaller"
+    items = appt.list_appointments(
+        db, current_user,
+        start=appt.parse_when(start, "start") if start else None,
+        end=appt.parse_when(end, "end") if end else None,
+        statuses=statuses,
+        only_mine=mine or is_telecaller or _scoping_active(current_user),
+    )
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    return {"appointments": items, "last_30_days": appt.no_show_rate(db, current_user.org_id, since)}
 
 
 # ---------------------------------------------------------------------------

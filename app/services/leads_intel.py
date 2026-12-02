@@ -12,15 +12,22 @@ Owns:
     and must never reach an average.
   * telecaller scoping (`scoping_active`, `assigned_contact_keys`).
   * `find_lead_by_phone`, `create_lead_row` — the one set of lead-creation
-    rules shared by POST /api/leads and the bulk importer.
+    rules shared by POST /api/leads, the bulk importer and every inbound
+    adapter. `LeadOrigin` decides what a duplicate number means: a hard 409
+    for a human typing one, a logged re-enquiry for a machine delivering one.
+  * `log_enquiry` / `enquiry_history` — the provenance trail a captured lead
+    carries, and `notify_re_enquiry`, which tells its owner the person came
+    back.
   * the org knowledge base dict the analyzer and brief generator ground in.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -30,8 +37,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import INCLUDE_ARCHIVED_LEADS
-from app.models import AudioCall, FollowUp, Lead, LeadAnalysis, Organization, User
-from app.utils.lead_ids import lead_display_id
+from app.models import AudioCall, FollowUp, Lead, LeadAnalysis, LeadEnquiry, Organization, User
+# One-directional by construction: app.services.dnd defers its own import of
+# this module to call time, so the suppression check can live on the lead
+# creation path without the two modules importing each other at start-up.
+from app.services import dnd as dnd_service
+from app.utils.lead_ids import client_display_id, lead_display_id
 from app.utils.lead_intelligence import (
     call_sentiment_label,
     inbox_header,
@@ -40,6 +51,7 @@ from app.utils.lead_intelligence import (
     telecaller_score,
 )
 from app.utils.memory_bubble import contact_key_from_call_id, normalize_phone
+from app.utils.notifications import add_notification
 from app.utils.push_notifications import send_push_to_user
 
 logger = logging.getLogger(__name__)
@@ -396,10 +408,53 @@ def default_assignee(db: Session, org_id: str, actor) -> Optional[str]:
     return pick_telecaller_for_assignment(db, org_id)
 
 
+class LeadOrigin(str, Enum):
+    """Who produced this lead: a person typing it, or a machine delivering it.
+
+    This is the whole of decision D1 (PRD_P0_PARITY §0), and it is passed in
+    explicitly rather than inferred from the request, because the same
+    duplicate number means opposite things depending on the answer. A human
+    typing a number that already exists is almost always about to re-add a
+    colleague's lead — the 2026-09-03 guard-rail refuses that, and must keep
+    refusing it. A webhook delivering the same number is a real person
+    enquiring a second time, and refusing it loses the enquiry and teaches the
+    sender to retry.
+
+    Sniffing the origin (from the path, an absent user, a header) would put
+    that decision one plausible refactor away from silently flipping, on the
+    exact code path where a wrong answer is either a lost lead or a lost
+    guard-rail.
+    """
+
+    MANUAL = "manual"       # a founder or telecaller typing into an app
+    CAPTURED = "captured"   # webhook, spreadsheet, ad platform, portal
+
+
+@dataclass(frozen=True)
+class SystemActor:
+    """The "who" for a lead nobody in the org created.
+
+    A captured lead has no human author, and borrowing the founder's identity
+    would make `created_by` a lie that the provenance columns exist precisely
+    to avoid. `id` is None (the column is nullable and honest about it) and the
+    role snapshot says `system`, so the board can render "added automatically"
+    instead of attributing it to a person.
+    """
+
+    id: Optional[str] = None
+    role: str = "system"
+    name: str = "LeadPilot"
+
+
+#: Singleton for every unauthenticated capture path.
+SYSTEM_ACTOR = SystemActor()
+
+
 class LeadCreateStatus(str, Enum):
     CREATED = "created"
     RESTORED = "restored"     # an archived lead for this number was revived
     DUPLICATE = "duplicate"   # an active lead already holds this number
+    RE_ENQUIRY = "re_enquiry" # captured: an existing lead enquired again (R2)
     INVALID = "invalid"       # missing name, or an unusable phone number
 
 
@@ -413,6 +468,10 @@ class LeadCreateResult:
     existing_contact_key: Optional[str] = None
     owner_name: Optional[str] = None
     notify_user_id: Optional[str] = None
+    enquiry: Optional[Any] = None
+    #: How many enquiries this lead has now, so a caller can say "3rd enquiry"
+    #: without a second query.
+    enquiry_count: Optional[int] = None
 
 
 def _owner_name(db: Session, user_id: Optional[str]) -> Optional[str]:
@@ -438,6 +497,173 @@ def _revive_lead(db: Session, existing: Lead, actor, *, name, phone, reason, sou
     return existing
 
 
+def log_enquiry(
+    db: Session,
+    lead: Lead,
+    *,
+    source: Optional[str] = None,
+    source_id: Optional[str] = None,
+    payload: Optional[Dict[str, Any]] = None,
+    ad_click_ids: Optional[Dict[str, str]] = None,
+    received_at: Optional[datetime] = None,
+    bump: bool = False,
+) -> LeadEnquiry:
+    """Record one inbound enquiry against a lead, including the first.
+
+    The first one is logged too, not only repeats: R24a's requirement is that a
+    captured lead can answer "where did this come from, and when" from stored
+    evidence rather than inference, and `Lead.source` is a 50-character label,
+    not evidence. The raw body on the enquiry is what makes lawful basis
+    answerable a year later.
+
+    Staged, not committed — an enquiry and the lead change that goes with it
+    must land in one transaction or neither.
+    """
+    row = LeadEnquiry(
+        id=str(uuid.uuid4()),
+        org_id=lead.org_id,
+        lead_id=lead.id,
+        source_id=source_id,
+        # Snapshot rather than a join: the source row can be deleted, and the
+        # enquiry still has to say where it came from.
+        source=source or lead.source,
+        received_at=received_at or datetime.now(timezone.utc),
+        payload=payload,
+    )
+    db.add(row)
+
+    if ad_click_ids:
+        # Merge, never replace. A lead that clicked a Meta ad in March and a
+        # Google ad in September has two identifiers, and dropping the older
+        # one loses the attribution for a conversion that may credit either.
+        # Reassigned as a new dict because a plain JSON column does not track
+        # in-place mutation.
+        merged = dict(lead.ad_click_ids or {})
+        merged.update({k: v for k, v in ad_click_ids.items() if v})
+        lead.ad_click_ids = merged
+
+    if bump:
+        # A lead that just enquired again is not stale, and every recency
+        # ordering in the product reads updated_at.
+        lead.updated_at = datetime.now(timezone.utc)
+    return row
+
+
+def enquiry_count_for(db: Session, lead_id: str) -> int:
+    return int(db.query(func.count(LeadEnquiry.id)).filter(LeadEnquiry.lead_id == lead_id).scalar() or 0)
+
+
+def enquiry_history(db: Session, lead_id: str, *, limit: int = 20) -> List[Dict[str, Any]]:
+    """Newest-first "Nth enquiry · source · date" rows for a lead detail screen.
+
+    The stored payload is deliberately NOT returned: it is evidence for the
+    org, not something to render to whoever opens the lead, and it can contain
+    whatever an external system chose to send.
+    """
+    rows = (
+        db.query(LeadEnquiry)
+        .filter(LeadEnquiry.lead_id == lead_id)
+        .order_by(LeadEnquiry.received_at.asc())
+        .all()
+    )
+    numbered = [
+        {
+            "id": row.id,
+            "ordinal": index,
+            "label": f"{_ordinal(index)} enquiry",
+            "source": row.source,
+            "received_at": row.received_at.isoformat() if row.received_at else None,
+        }
+        for index, row in enumerate(rows, start=1)
+    ]
+    return list(reversed(numbered))[:limit]
+
+
+def notify_re_enquiry(
+    db: Session,
+    lead: Lead,
+    *,
+    enquiry_count: Optional[int] = None,
+    source: Optional[str] = None,
+    push=None,
+) -> None:
+    """Tell whoever owns the lead that this person came back.
+
+    A repeat enquiry is the strongest buying signal the product ever sees, and
+    it arrives while nobody is looking at the screen — so it is pushed to the
+    assigned telecaller. An unassigned lead has no one to push to, so the
+    founder is told instead; saying nothing would make the merge behaviour
+    (R2) indistinguishable from dropping the enquiry on the floor.
+
+    Commits: the enquiry itself is already durable by the time this runs, and
+    a notification row that is not saved before the push goes out is a push
+    that points at nothing.
+    """
+    # Resolved here rather than as a default argument so the sender is one
+    # module attribute, replaceable by a test or by a future transport, instead
+    # of a function object captured at import time.
+    push = push or send_push_to_user
+    label = lead.name or lead.contact_key
+    ordinal = f"{_ordinal(enquiry_count)} enquiry" if enquiry_count else "New enquiry"
+    via = f" via {source}" if source else ""
+    add_notification(
+        db,
+        org_id=lead.org_id,
+        notification_type="lead_re_enquiry",
+        title="Repeat enquiry",
+        message=f"{label} enquired again{via} ({ordinal}).",
+        severity="info",
+        entity_type="lead",
+        entity_id=lead.id,
+    )
+    db.commit()
+
+    recipients: List[str] = []
+    if lead.assigned_to:
+        recipients.append(lead.assigned_to)
+    else:
+        recipients.extend(
+            u.id
+            for u in db.query(User).filter(
+                User.org_id == lead.org_id,
+                User.role.in_(("founder", "admin")),
+                User.is_active == True,  # noqa: E712
+            )
+        )
+    for user_id in recipients:
+        push(
+            db, user_id,
+            title="Repeat enquiry",
+            body=f"{label} enquired again{via}.",
+            data={"type": "lead_re_enquiry", "lead_id": lead.id,
+                  "contact_key": lead.contact_key or ""},
+        )
+
+
+def _ordinal(n: int) -> str:
+    suffix = "th" if 11 <= (n % 100) <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def with_org_country_code(db: Session, org_id: Optional[str], phone: str) -> str:
+    """Prefix a bare 10-digit local number with the org's country code.
+
+    Without this a US org's "972-836-8624" from a sheet is read as an Indian
+    number: the WhatsApp link dials India, and the same person entered as
+    "+1 972 836 8624" becomes a second lead. Numbers that already carry a
+    "+" or more than 10 digits are left alone, and so is every org without a
+    code set (India, the historical default)."""
+    if not phone or phone.startswith("+") or not org_id:
+        return phone
+    digits = re.sub(r"\D", "", phone)
+    if len(digits) != 10:
+        return phone
+    cc = db.query(Organization.default_country_code).filter(Organization.id == org_id).scalar()
+    if not cc or cc == "91":
+        return phone
+    return f"+{cc}{digits}"
+
+
 def create_lead_row(
     db: Session,
     org_id: str,
@@ -449,18 +675,34 @@ def create_lead_row(
     source: Optional[str] = None,
     assigned_to: Optional[str] = None,
     commit: bool = True,
+    origin: LeadOrigin = LeadOrigin.MANUAL,
+    source_id: Optional[str] = None,
+    payload: Optional[Dict[str, Any]] = None,
+    ad_click_ids: Optional[Dict[str, str]] = None,
+    received_at: Optional[datetime] = None,
 ) -> LeadCreateResult:
-    """Create (or revive) one lead, returning an outcome instead of raising so
-    the importer can report per-row statuses.
+    """Create (or revive, or re-enquire) one lead, returning an outcome instead
+    of raising so the importer can report per-row statuses.
+
+    Every path that puts a lead in the system goes through here — POST
+    /api/leads, the spreadsheet importer and every inbound adapter — because
+    dedupe, assignment, provenance, DND suppression and who-to-notify all live
+    here and nowhere else. An adapter that wrote a Lead row directly would
+    bypass all five silently.
 
     `assigned_to` must already be validated by the caller; None falls back to
     self-assignment (telecaller actor) or round-robin. `commit=False` lets the
     importer flush many rows in one transaction.
+
+    `origin` decides what a duplicate number means — see `LeadOrigin`. The
+    capture-only arguments (`source_id`, `payload`, `ad_click_ids`,
+    `received_at`) are the evidence R24a requires and are ignored for manual
+    entry, which has no payload to keep.
     """
     name = (name or "").strip()
     if not name:
         return LeadCreateResult(LeadCreateStatus.INVALID, error="Name is required")
-    raw_phone = (phone or "").strip()
+    raw_phone = with_org_country_code(db, org_id, (phone or "").strip())
     if not raw_phone:
         return LeadCreateResult(LeadCreateStatus.INVALID, error="Phone number is required")
     contact_key = normalize_phone(raw_phone)
@@ -468,31 +710,71 @@ def create_lead_row(
         return LeadCreateResult(LeadCreateStatus.INVALID,
                                 error="Enter a valid phone number (at least 10 digits).")
 
+    captured = origin is LeadOrigin.CAPTURED
+
+    def _enquiry_for(lead: Lead, *, bump: bool) -> LeadEnquiry:
+        return log_enquiry(
+            db, lead, source=source, source_id=source_id, payload=payload,
+            ad_click_ids=ad_click_ids, received_at=received_at, bump=bump,
+        )
+
     existing = find_lead_by_phone(db, org_id, raw_phone, include_deleted=True)
     if existing is not None and existing.deleted_at is None:
+        if not captured:
+            return LeadCreateResult(
+                LeadCreateStatus.DUPLICATE,
+                existing_name=existing.name or "A lead",
+                existing_contact_key=existing.contact_key,
+                owner_name=_owner_name(db, existing.assigned_to),
+            )
+        # R2 / decision D1. Nothing about the lead's own state is touched:
+        # pipeline_stage, deal_value, closed_at, client_since and dnd all stay
+        # exactly as they are. A lead in Negotiation that enquires again is
+        # still in Negotiation — a stage move is a human act, and rewinding it
+        # from a form submission would make LeadStageChange meaningless. dnd
+        # in particular must survive re-capture, or a suppressed number would
+        # become callable again just by filling in a web form.
+        enquiry = _enquiry_for(existing, bump=True)
+        db.commit() if commit else db.flush()
         return LeadCreateResult(
-            LeadCreateStatus.DUPLICATE,
+            LeadCreateStatus.RE_ENQUIRY,
+            lead=existing,
+            contact_key=existing.contact_key,
             existing_name=existing.name or "A lead",
             existing_contact_key=existing.contact_key,
             owner_name=_owner_name(db, existing.assigned_to),
+            notify_user_id=existing.assigned_to,
+            enquiry=enquiry,
+            enquiry_count=enquiry_count_for(db, existing.id),
         )
 
     if assigned_to is None:
         assigned_to = default_assignee(db, org_id, actor)
     notify = assigned_to if assigned_to and assigned_to != actor.id else None
+    # The org's suppression list, applied at creation rather than at call time:
+    # a number that asked not to be called must arrive already marked, however
+    # it arrives, or the first person to open the lead calls it.
+    suppressed = dnd_service.is_dnd(db, org_id, raw_phone)
 
     if existing is not None:
         lead = _revive_lead(db, existing, actor, name=name, phone=raw_phone, reason=reason,
-                            source=source, assigned_to=assigned_to, commit=commit)
+                            source=source, assigned_to=assigned_to, commit=False)
+        if suppressed:
+            lead.dnd = True
+        enquiry = _enquiry_for(lead, bump=False) if captured else None
+        db.commit() if commit else db.flush()
         return LeadCreateResult(LeadCreateStatus.RESTORED, lead=lead,
-                                contact_key=lead.contact_key, notify_user_id=notify)
+                                contact_key=lead.contact_key, notify_user_id=notify,
+                                enquiry=enquiry,
+                                enquiry_count=enquiry_count_for(db, lead.id) if captured else None)
 
     lead = Lead(
         id=str(uuid.uuid4()), contact_key=contact_key, name=name, phone=raw_phone,
         reason=reason, source=source, status="new", org_id=org_id, assigned_to=assigned_to,
-        created_by=actor.id, created_by_role=actor.role,
+        created_by=actor.id, created_by_role=actor.role, dnd=suppressed,
     )
     db.add(lead)
+    enquiry = _enquiry_for(lead, bump=False) if captured else None
     try:
         db.commit() if commit else db.flush()
     except IntegrityError as exc:
@@ -501,6 +783,19 @@ def create_lead_row(
         # pre-check and raced to INSERT; the loser hits uq_leads_org_contact_key.
         clash = db.query(Lead).filter(Lead.contact_key == contact_key, Lead.org_id == org_id).first()
         if clash:
+            if captured:
+                # Two deliveries of the same enquiry, or two enquiries in the
+                # same second. Either way the winner's lead exists, and the
+                # loser is a re-enquiry — not an error the sender should retry.
+                enquiry = _enquiry_for(clash, bump=True)
+                db.commit() if commit else db.flush()
+                return LeadCreateResult(
+                    LeadCreateStatus.RE_ENQUIRY, lead=clash, contact_key=clash.contact_key,
+                    existing_name=clash.name or "A lead", existing_contact_key=clash.contact_key,
+                    owner_name=_owner_name(db, clash.assigned_to),
+                    notify_user_id=clash.assigned_to, enquiry=enquiry,
+                    enquiry_count=enquiry_count_for(db, clash.id),
+                )
             return LeadCreateResult(LeadCreateStatus.DUPLICATE, existing_name=clash.name or "A lead",
                                     existing_contact_key=clash.contact_key)
         logger.error("create_lead IntegrityError (org=%s assigned_to=%s contact_key=%s): %s",
@@ -514,7 +809,8 @@ def create_lead_row(
             ),
         )
     return LeadCreateResult(LeadCreateStatus.CREATED, lead=lead, contact_key=contact_key,
-                            notify_user_id=notify)
+                            notify_user_id=notify, enquiry=enquiry,
+                            enquiry_count=enquiry_count_for(db, lead.id) if captured else None)
 
 
 def _validate_requested_owner(db: Session, current_user, requested_owner: Optional[str]) -> None:
@@ -572,7 +868,8 @@ def create_lead(db: Session, current_user, payload: Dict[str, Any]) -> Dict[str,
         "contact_key": result.contact_key,
         "name": lead.name,
         "status": "new",
-        "display_id": lead_display_id(current_user.organization.slug, lead.id),
+        "display_id": lead_display_id(current_user.organization, lead),
+        "client_display_id": client_display_id(current_user.organization, lead),
         "created": True,
         "restored": restored,
     }
@@ -701,6 +998,11 @@ def lead_detail_for_telecaller(contact_key: str, db: Session, current_user) -> D
             lead_row.client_since.isoformat() if lead_row and lead_row.client_since else None
         ),
         "latest_call": latest_call_block_from_history(history_analyses),
+        # R24a: the call action is disabled on a suppressed lead, so the flag
+        # has to reach the app — a lead the server knows not to call but the
+        # phone does not is worse than no flag at all.
+        "dnd": bool(lead_row and lead_row.dnd),
+        "enquiries": enquiry_history(db, lead_row.id) if lead_row else [],
     }
 
 

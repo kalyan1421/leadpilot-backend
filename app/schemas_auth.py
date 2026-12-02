@@ -3,7 +3,7 @@
 from enum import Enum
 from typing import Annotated, List, Optional
 
-from pydantic import AfterValidator, BaseModel, EmailStr, Field
+from pydantic import model_validator, AfterValidator, BaseModel, EmailStr, Field
 
 
 class Role(str, Enum):
@@ -119,6 +119,16 @@ class AlertConfig(BaseModel):
     # other thresholds.
     recall_days: Optional[int] = Field(None, ge=7, le=730)
 
+    # Routing SLA, re-churn and escalations (PRD_P0_PARITY R4/R5). Defaults
+    # live in dashboard_common.ALERT_DEFAULTS; a key missing here is silently
+    # dropped on PATCH, which is how these were un-editable before.
+    first_call_sla_minutes: Optional[int] = Field(None, ge=5, le=1440)
+    rechurn_max_cycles: Optional[int] = Field(None, ge=1, le=10)
+    rechurn_enabled: Optional[int] = Field(None, ge=0, le=1)
+    speed_to_lead_minutes: Optional[int] = Field(None, ge=0, le=1440)   # 0 = off
+    missed_call_minutes: Optional[int] = Field(None, ge=0, le=1440)     # 0 = off
+    escalation_hourly_max: Optional[int] = Field(None, ge=1, le=200)
+
 
 class OrgProfileRequest(BaseModel):
     """All fields optional — the onboarding wizard sends everything at once on
@@ -151,6 +161,12 @@ class OrgProfileRequest(BaseModel):
     # to True after scripts/backfill_lead_assignment.py has been run for this
     # org — otherwise a telecaller's inbox goes from "everything" to "empty".
     strict_lead_scoping: Optional[bool] = None
+    # Digits only, e.g. "1" (US) or "91" (India). Applied to bare local numbers.
+    default_country_code: Optional[str] = Field(None, pattern=r"^[1-9][0-9]{0,3}$")
+    # Display-ID format. Letters, digits and hyphens; null = derived default.
+    lead_id_prefix: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,19}$")
+    client_id_prefix: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,19}$")
+    id_digits: Optional[int] = Field(None, ge=3, le=8)
 
 
 class OrgProfileResponse(BaseModel):
@@ -172,6 +188,22 @@ class OrgProfileResponse(BaseModel):
     address: Optional[str] = None
     alert_config: Optional[AlertConfig] = None
     strict_lead_scoping: bool = False
+    default_country_code: Optional[str] = None
+    lead_id_prefix: Optional[str] = None
+    client_id_prefix: Optional[str] = None
+    id_digits: Optional[int] = None
+    effective_lead_id_prefix: Optional[str] = None
+    effective_client_id_prefix: Optional[str] = None
+    effective_id_digits: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _effective_ids(self):
+        from app.utils import lead_ids
+
+        self.effective_lead_id_prefix = lead_ids.lead_prefix(self)
+        self.effective_client_id_prefix = lead_ids.client_prefix(self)
+        self.effective_id_digits = lead_ids.id_digits(self)
+        return self
 
     class Config:
         from_attributes = True

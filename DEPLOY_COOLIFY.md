@@ -156,7 +156,12 @@ pre-call briefs run on a Celery worker (`app/workers/`). On Coolify:
 
    Give it the same env as the web service (`DATABASE_URL`, `SARVAM_API_KEYS`, `GEMINI_API_KEYS`,
    `SUPABASE_*`, `STORAGE_MODE=supabase`, `REDIS_URL`). No port, no health check.
-3. `STORAGE_MODE=local` does not work across two containers — the worker cannot see the web
+3. The **scheduler** (Celery beat) is what fires the 5-minute re-churn and escalation sweeps,
+   the Google Sheets lead poll, visit reminders, conversion uploads and the weekly drift
+   report. Run exactly one: either set `RUN_WORKER_IN_WEB=1` on the web service
+   (scripts/start.sh starts `worker -B` next to uvicorn), or add `-B` to the single worker
+   above. Without one of these, nothing periodic ever runs.
+4. `STORAGE_MODE=local` does not work across two containers — the worker cannot see the web
    container's disk. Use Supabase Storage (Step 2).
 
 If `REDIS_URL` is unset the web service runs the tasks itself (eager mode). That keeps a single

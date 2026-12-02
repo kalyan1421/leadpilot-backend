@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from app.utils.lead_ids import lead_display_id
 
 
@@ -15,12 +17,13 @@ def _register_founder(client, org_name="Acme Homes"):
     return response.json()["access_token"]
 
 
-def test_lead_display_id_uses_sanitized_org_slug():
-    assert lead_display_id("Acme Homes & Co", "123e4567-e89b-12d3-a456") == "ACME-HOMES-CO-123E4567"
+def test_lead_display_id_is_org_name_plus_padded_number():
+    org = SimpleNamespace(name="Acme Homes & Co", slug="acme-homes-co", lead_id_prefix=None, id_digits=None)
+    assert lead_display_id(org, SimpleNamespace(id="123e4567", lead_number=7)) == "ACME-00007"
 
 
 def test_lead_display_id_handles_missing_lead():
-    assert lead_display_id("acme", None) is None
+    assert lead_display_id(SimpleNamespace(name="acme"), None) is None
 
 
 def test_board_and_detail_return_same_org_scoped_display_id(client):
@@ -32,7 +35,7 @@ def test_board_and_detail_return_same_org_scoped_display_id(client):
         json={"name": "Priya", "phone": "+919999999999"},
     )
     assert created.status_code == 201, created.text
-    assert created.json()["display_id"].startswith("ACME-HOMES-")
+    assert created.json()["display_id"] == "ACME-00001"
 
     board = client.get("/api/leads/board", headers=headers)
     assert board.status_code == 200, board.text
