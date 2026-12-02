@@ -33,6 +33,10 @@ envVarGroups:
         value: supabase              # local storage is not shared with the worker container
       - key: SUPABASE_STORAGE_BUCKET
         value: audio-calls
+      - key: INTEGRATION_SECRET_KEY    # Fernet key for R17 ad-platform tokens
+        sync: false
+      - key: PUBLIC_BASE_URL           # R13 tracked file links
+        sync: false
       - key: REASONING_PROVIDER
         value: gemini
       - key: DEBUG

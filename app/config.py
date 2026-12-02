@@ -115,6 +115,16 @@ class Settings(BaseSettings):
     # How often beat polls every enabled sheet source, in minutes.
     google_sheets_poll_minutes: int = 2
 
+    # R17 ad-platform tokens are stored Fernet-encrypted with this key
+    # (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`).
+    # Unset -> saving a token is refused rather than stored in the clear.
+    integration_secret_key: Optional[str] = None
+
+    # R13 tracked file links are built on this origin (the API's public URL,
+    # e.g. https://leadpilot-backend-perc.onrender.com). Unset -> the
+    # request's own base URL is used.
+    public_base_url: Optional[str] = None
+
     # Error reporting (Sentry). Unset -> never initialised, so local/dev/test
     # boots are unaffected. Environment defaults to "production" in app/main.py
     # so a forgotten SENTRY_ENVIRONMENT never files prod errors under "dev".

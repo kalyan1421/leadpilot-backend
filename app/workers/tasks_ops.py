@@ -911,3 +911,54 @@ def send_visit_reminders(self) -> Dict[str, Any]:
         return send_due_reminders(db)
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# R17 — closed-won conversion uploads
+# ---------------------------------------------------------------------------
+
+
+def run_conversion_uploads(db) -> Dict[str, Any]:
+    """Per org with an ad-platform connection: queue new closed-won leads,
+    then send what is due. One Redis lock per org, like the other sweeps."""
+    from app.models import AdPlatformConnection
+    from app.services import conversions
+
+    summary: Dict[str, Any] = {"orgs": 0, "locked": [], "results": {}}
+    org_ids = [r[0] for r in db.query(AdPlatformConnection.org_id).distinct()]
+    lock = get_lock()
+    for org_id in org_ids:
+        key = f"leadpilot:conversions:{org_id}"
+        if not lock.acquire(key, SWEEP_LOCK_TTL_SECONDS):
+            summary["locked"].append(org_id)
+            continue
+        try:
+            queued = conversions.enqueue_new(db, org_id)
+            sent = conversions.process_due(db, org_id)
+            summary["results"][org_id] = {"queued": queued, **sent}
+            summary["orgs"] += 1
+        except Exception:
+            db.rollback()
+            logger.exception("conversion sweep failed org_id=%s", org_id)
+        finally:
+            lock.release(key)
+    return summary
+
+
+@celery_app.task(
+    bind=True,
+    name="leadpilot.send_conversion_uploads",
+    max_retries=2,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+)
+def send_conversion_uploads(self) -> Dict[str, Any]:
+    import app.database as app_database
+
+    db = app_database.SessionLocal()
+    try:
+        return run_conversion_uploads(db)
+    finally:
+        db.close()

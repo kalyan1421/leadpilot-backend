@@ -66,6 +66,12 @@ BEAT_SCHEDULE = {
         "schedule": crontab(minute=f"4-59/{SWEEP_INTERVAL_MINUTES}"),
         "options": {"queue": "default"},
     },
+    # R17 — queue and send closed-won conversions to Meta / Google.
+    "conversion-uploads": {
+        "task": "leadpilot.send_conversion_uploads",
+        "schedule": crontab(minute=f"1-59/{SWEEP_INTERVAL_MINUTES}"),
+        "options": {"queue": "default"},
+    },
     # R1a — pull new rows from every enabled Google Sheets lead source and
     # turn them into leads (+ notifications). A plain interval rather than a
     # crontab so any GOOGLE_SHEETS_POLL_MINUTES works, not just divisors of 60.
