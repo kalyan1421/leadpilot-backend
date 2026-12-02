@@ -1,7 +1,8 @@
 # LeadPilot backend — production dependencies
 fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
-sqlalchemy>=2.0.0
+# <2.1: 2.1 switched the default postgresql:// driver to psycopg v3 (not installed).
+sqlalchemy>=2.0.0,<2.1
 psycopg2-binary>=2.9.0
 alembic>=1.12.0
 pydantic>=2.5.0

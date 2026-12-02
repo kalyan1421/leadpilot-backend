@@ -58,4 +58,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 # It needs REDIS_URL and the same DATABASE_URL/provider/storage env as the web
 # service, and no PORT. Without REDIS_URL the web service runs tasks itself
 # (eager mode, dev only).
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# scripts/start.sh = the migrate-then-serve above, plus the optional in-container
+# Celery worker (RUN_WORKER_IN_WEB=1). Behaviour is unchanged when the flag is unset.
+CMD ["sh", "scripts/start.sh"]
