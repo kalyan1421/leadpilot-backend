@@ -161,6 +161,8 @@ class OrgProfileRequest(BaseModel):
     # to True after scripts/backfill_lead_assignment.py has been run for this
     # org — otherwise a telecaller's inbox goes from "everything" to "empty".
     strict_lead_scoping: Optional[bool] = None
+    # Digits only, e.g. "1" (US) or "91" (India). Applied to bare local numbers.
+    default_country_code: Optional[str] = Field(None, pattern=r"^[1-9][0-9]{0,3}$")
 
 
 class OrgProfileResponse(BaseModel):
@@ -182,6 +184,7 @@ class OrgProfileResponse(BaseModel):
     address: Optional[str] = None
     alert_config: Optional[AlertConfig] = None
     strict_lead_scoping: bool = False
+    default_country_code: Optional[str] = None
 
     class Config:
         from_attributes = True

@@ -66,6 +66,11 @@ class Organization(Base):
     # changes on deploy.
     strict_lead_scoping = Column(Boolean, nullable=False, default=False)
 
+    # Country calling code (digits, no "+") used to read a bare local number
+    # from a sheet, webhook or import, e.g. "1" for a US org. NULL = India
+    # (91), the implicit default before this existed.
+    default_country_code = Column(String(4), nullable=True)
+
     # Founder-configurable alert thresholds (settings page → Alert Configuration).
     # JSON blob of {wastage_days, zombie_days, performance_gap, quality_floor};
     # nullable so existing orgs fall back to the engine's built-in defaults until

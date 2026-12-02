@@ -24,6 +24,7 @@ Owns:
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -644,6 +645,25 @@ def _ordinal(n: int) -> str:
     return f"{n}{suffix}"
 
 
+def with_org_country_code(db: Session, org_id: Optional[str], phone: str) -> str:
+    """Prefix a bare 10-digit local number with the org's country code.
+
+    Without this a US org's "972-836-8624" from a sheet is read as an Indian
+    number: the WhatsApp link dials India, and the same person entered as
+    "+1 972 836 8624" becomes a second lead. Numbers that already carry a
+    "+" or more than 10 digits are left alone, and so is every org without a
+    code set (India, the historical default)."""
+    if not phone or phone.startswith("+") or not org_id:
+        return phone
+    digits = re.sub(r"\D", "", phone)
+    if len(digits) != 10:
+        return phone
+    cc = db.query(Organization.default_country_code).filter(Organization.id == org_id).scalar()
+    if not cc or cc == "91":
+        return phone
+    return f"+{cc}{digits}"
+
+
 def create_lead_row(
     db: Session,
     org_id: str,
@@ -682,7 +702,7 @@ def create_lead_row(
     name = (name or "").strip()
     if not name:
         return LeadCreateResult(LeadCreateStatus.INVALID, error="Name is required")
-    raw_phone = (phone or "").strip()
+    raw_phone = with_org_country_code(db, org_id, (phone or "").strip())
     if not raw_phone:
         return LeadCreateResult(LeadCreateStatus.INVALID, error="Phone number is required")
     contact_key = normalize_phone(raw_phone)
