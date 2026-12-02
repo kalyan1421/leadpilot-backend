@@ -25,6 +25,8 @@ from app.api.dashboard import router as dashboard_router
 from app.api.dnd import router as dnd_router
 from app.api.ad_spend import router as ad_spend_router
 from app.api.ad_connections import router as ad_connections_router
+from app.api.files import public_router as files_public_router
+from app.api.files import router as files_router
 from app.api.follow_ups import router as follow_ups_router
 from app.api.ingest import router as ingest_router
 from app.api.lead_import import router as lead_import_router
@@ -176,6 +178,8 @@ app.include_router(whatsapp_templates_router)
 app.include_router(dnd_router)
 app.include_router(ad_spend_router)
 app.include_router(ad_connections_router)
+app.include_router(files_router)
+app.include_router(files_public_router)
 
 
 @app.on_event("startup")
