@@ -23,6 +23,7 @@ from app.api.calls import intel_router
 from app.api.client_records import services_router, visits_router
 from app.api.dashboard import router as dashboard_router
 from app.api.dnd import router as dnd_router
+from app.api.ad_spend import router as ad_spend_router
 from app.api.follow_ups import router as follow_ups_router
 from app.api.ingest import router as ingest_router
 from app.api.lead_import import router as lead_import_router
@@ -172,6 +173,7 @@ app.include_router(lead_sources_router)
 app.include_router(automation_rules_router)
 app.include_router(whatsapp_templates_router)
 app.include_router(dnd_router)
+app.include_router(ad_spend_router)
 
 
 @app.on_event("startup")
