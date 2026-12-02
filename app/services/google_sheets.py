@@ -144,6 +144,68 @@ def _a1_range(cfg: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Preview (test the connection before saving a source)
+# ---------------------------------------------------------------------------
+
+PREVIEW_SAMPLE_ROWS = 3
+
+
+def _fetch_meta(spreadsheet_id: str) -> Dict[str, Any]:
+    """Spreadsheet title and tab names."""
+    res = _authorized_session().get(
+        f"{SHEETS_API}/{spreadsheet_id}",
+        params={"fields": "properties.title,sheets.properties.title"},
+        timeout=30,
+    )
+    if res.status_code in (403, 404):
+        raise SheetsConfigError(_access_error(res))
+    res.raise_for_status()
+    body = res.json()
+    return {
+        "title": (body.get("properties") or {}).get("title"),
+        "tabs": [s["properties"]["title"] for s in body.get("sheets") or [] if s.get("properties")],
+    }
+
+
+def preview(config: Optional[Dict[str, Any]], *, fetch=None, fetch_meta=None) -> Dict[str, Any]:
+    """Read a sheet the way a sync would, without saving anything.
+
+    Returns the tab list, the header row, a few sample rows and a best-guess
+    column mapping, so the founder picks Name and Phone from the real headers
+    instead of typing them, and a wrong link or an unshared sheet shows up
+    before the source exists rather than at the next poll.
+    """
+    from app.api.lead_import import _guess_mapping
+
+    fetch = fetch or _fetch_values
+    fetch_meta = fetch_meta or _fetch_meta
+    cfg = normalise_config(config)
+    meta = fetch_meta(cfg["spreadsheet_id"])
+    if cfg.get("sheet_name") and cfg["sheet_name"] not in meta["tabs"]:
+        raise SheetsConfigError(
+            f"There's no tab called \"{cfg['sheet_name']}\". Tabs in this sheet: {', '.join(meta['tabs']) or 'none'}."
+        )
+    rows = fetch(cfg["spreadsheet_id"], _a1_range(cfg))
+    header_row = cfg["header_row"]
+    headers = [str(h).strip() for h in rows[header_row - 1]] if len(rows) >= header_row else []
+    data = rows[header_row:]
+    samples = [
+        {h: (str(r[i]).strip() if i < len(r) else "") for i, h in enumerate(headers) if h}
+        for r in data[:PREVIEW_SAMPLE_ROWS]
+    ]
+    return {
+        "spreadsheet_title": meta["title"],
+        "tabs": meta["tabs"],
+        "sheet_name": cfg.get("sheet_name") or (meta["tabs"][0] if meta["tabs"] else None),
+        "headers": [h for h in headers if h],
+        "data_rows": len(data),
+        "sample_rows": samples,
+        "suggested_map": _guess_mapping([h for h in headers if h]),
+        "service_account_email": service_account_email(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Google credentials
 # ---------------------------------------------------------------------------
 
