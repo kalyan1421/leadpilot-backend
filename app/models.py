@@ -1251,3 +1251,36 @@ class AdPlatformConnection(Base):
 
     def __repr__(self):
         return f"<AdPlatformConnection(org_id='{self.org_id}', platform='{self.platform}', enabled={self.enabled})>"
+
+
+# ---------------------------------------------------------------------------
+# Lead.assigned_at bookkeeping
+# ---------------------------------------------------------------------------
+#
+# R4 (re-churn), R5 (speed-to-lead escalation) and R16 (speed-to-lead report)
+# all measure from `assigned_at`, but only the automation engine stamped it.
+# Leads created by hand, imported from CSV, created from a call, revived, or
+# reassigned by a founder carried an owner and a NULL `assigned_at`, so they
+# were invisible to the speed-to-lead report and fell back to `created_at`
+# in the sweeps. Stamping it here, on the attribute, covers every path.
+
+from sqlalchemy import event as _sa_event  # noqa: E402
+from sqlalchemy.orm.base import NO_VALUE as _NO_VALUE  # noqa: E402
+
+
+def _stamp_assigned_at(target, value, oldvalue, initiator):
+    if value == oldvalue:
+        return
+    if value is None:
+        target.assigned_at = None
+        return
+    # A brand-new row given an explicit assigned_at (backfills, tests,
+    # automation) keeps it.
+    if oldvalue in (None, _NO_VALUE) and target.__dict__.get("assigned_at") is not None:
+        return
+    from datetime import datetime as _dt, timezone as _tz
+
+    target.assigned_at = _dt.now(_tz.utc)
+
+
+_sa_event.listen(Lead.assigned_to, "set", _stamp_assigned_at, active_history=True)
