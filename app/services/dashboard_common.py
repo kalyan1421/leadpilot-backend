@@ -57,10 +57,8 @@ ALERT_DEFAULTS: Dict[str, int] = {
     #
     # Every value below is minutes-or-count and merges through
     # `merge_alert_config` like the rest, so an org tunes them in the same
-    # blob. They do NOT yet appear on `schemas_auth.AlertConfig`, which means
-    # the settings PATCH silently drops them — until that schema gains the
-    # fields, these are engine defaults, not founder-editable. Stated here
-    # rather than discovered later by a founder whose saved value vanished.
+    # blob. Each key must also exist on `schemas_auth.AlertConfig`, or the
+    # settings PATCH silently drops it (tests/test_alert_config_keys.py).
 
     # How long a lead may sit with its owner, uncalled, before the re-churn
     # sweep takes it off them. 60 is a starting number, not a client-agreed

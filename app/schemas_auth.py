@@ -119,6 +119,16 @@ class AlertConfig(BaseModel):
     # other thresholds.
     recall_days: Optional[int] = Field(None, ge=7, le=730)
 
+    # Routing SLA, re-churn and escalations (PRD_P0_PARITY R4/R5). Defaults
+    # live in dashboard_common.ALERT_DEFAULTS; a key missing here is silently
+    # dropped on PATCH, which is how these were un-editable before.
+    first_call_sla_minutes: Optional[int] = Field(None, ge=5, le=1440)
+    rechurn_max_cycles: Optional[int] = Field(None, ge=1, le=10)
+    rechurn_enabled: Optional[int] = Field(None, ge=0, le=1)
+    speed_to_lead_minutes: Optional[int] = Field(None, ge=0, le=1440)   # 0 = off
+    missed_call_minutes: Optional[int] = Field(None, ge=0, le=1440)     # 0 = off
+    escalation_hourly_max: Optional[int] = Field(None, ge=1, le=200)
+
 
 class OrgProfileRequest(BaseModel):
     """All fields optional — the onboarding wizard sends everything at once on
