@@ -730,6 +730,14 @@ class ClientVisit(Base):
     # the truth about both.
     scheduled_at = Column(DateTime(timezone=True), nullable=True, index=True)
 
+    # R14 reminder bookkeeping. Each is claimed in the same UPDATE that picks
+    # the row, so a reminder fires once even across overlapping beat runs.
+    reminder_24h_sent_at = Column(DateTime(timezone=True), nullable=True)
+    reminder_2h_sent_at = Column(DateTime(timezone=True), nullable=True)
+
+    # For an attended visit: when it happened. For a booking: equal to
+    # scheduled_at until the outcome is logged (the column is NOT NULL and
+    # predates bookings). Never read it without filtering on `status`.
     visited_at = Column(DateTime(timezone=True), nullable=False, index=True)
     # What they ACTUALLY paid, which routinely isn't the sum of the list prices
     # — packages, discounts, part payments. Nullable: a consultation or a
@@ -1214,3 +1222,32 @@ from app.models_llm import LlmGeneration  # noqa: E402,F401
 
 from app.models_auth import RefreshToken  # noqa: E402,F401
 from app.models_facts import LeadFact  # noqa: E402,F401
+
+
+class AdPlatformConnection(Base):
+    """An org's link to one ad platform, for R17 conversion uploads.
+
+    `enabled` is the founder's per-platform off switch, and the upload queue
+    reads it (not just the UI). `config` holds non-secret identifiers (Meta
+    dataset/pixel id; Google customer id and conversion action). The access
+    token lives only in `secret_encrypted`, Fernet-encrypted with
+    INTEGRATION_SECRET_KEY, and is never returned by any API.
+    """
+
+    __tablename__ = "ad_platform_connections"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    platform = Column(String(20), nullable=False)               # 'meta' | 'google'
+    enabled = Column(Boolean, nullable=False, default=False)
+    config = Column(JSON, nullable=True)
+    secret_encrypted = Column(Text, nullable=True)
+    updated_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    __table_args__ = (UniqueConstraint("org_id", "platform", name="uq_ad_platform_connections_org_platform"),)
+
+    def __repr__(self):
+        return f"<AdPlatformConnection(org_id='{self.org_id}', platform='{self.platform}', enabled={self.enabled})>"

@@ -884,3 +884,30 @@ def sync_google_sheets(self) -> Dict[str, Any]:
         return run_sheets_sync(db)
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# R14 — visit reminders
+# ---------------------------------------------------------------------------
+
+
+@celery_app.task(
+    bind=True,
+    name="leadpilot.send_visit_reminders",
+    max_retries=2,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+)
+def send_visit_reminders(self) -> Dict[str, Any]:
+    """Beat entry point for R14's T-24h and T-2h reminders. Each row is
+    claimed by an UPDATE before its push, so overlapping runs can't double-send."""
+    import app.database as app_database
+    from app.services.appointments import send_due_reminders
+
+    db = app_database.SessionLocal()
+    try:
+        return send_due_reminders(db)
+    finally:
+        db.close()

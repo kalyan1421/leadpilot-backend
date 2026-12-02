@@ -244,7 +244,13 @@ def _money_by_lead(db: Session, org_id: str, lead_ids: List[str]) -> Dict[str, D
         ClientVisit.lead_id.label("lead_id"),
         ClientVisit.amount.label("amount"),
         ClientVisit.visited_at.label("visited_at"),
-    ).where(ClientVisit.org_id == org_id, ClientVisit.lead_id.in_(lead_ids))
+    ).where(
+        ClientVisit.org_id == org_id,
+        ClientVisit.lead_id.in_(lead_ids),
+        # R14 audit: bookings (scheduled/confirmed/no_show/cancelled) hold no
+        # money, and a future scheduled_at must never become last_visit_at.
+        ClientVisit.status == "attended",
+    )
     packages = select(
         ClientPackage.lead_id.label("lead_id"),
         ClientPackage.amount.label("amount"),
