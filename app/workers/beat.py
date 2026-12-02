@@ -6,11 +6,9 @@
 Both point at the SAME Celery app as app.workers.celery_app (`app` below is
 that object) — this module only adds the schedule and imports the scheduled
 tasks so they are registered. Workers started with `-A app.workers.celery_app`
-keep working for the pipeline tasks but will reject every task defined in
-app.workers.tasks_ops (`leadpilot.weekly_drift_report`,
-`leadpilot.rechurn_stale_assignments`, `leadpilot.escalation_sweep`) as
-unknown, because `celery_app.conf.imports` lists only app.workers.tasks;
-either start them from here or add "app.workers.tasks_ops" to that tuple.
+also accept the app.workers.tasks_ops tasks: celery_app registers that module
+through OPTIONAL_TASK_MODULES. In production, beat runs as its own single
+instance (`leadpilot-beat` in render.yaml); it only enqueues.
 
 Times are UTC (celery_app sets timezone="UTC"); the comment on each entry
 gives the IST wall-clock time that was actually asked for.

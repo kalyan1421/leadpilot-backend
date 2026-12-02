@@ -5,6 +5,7 @@
 #                      version keeps serving) so the container command is just
 #                      uvicorn — two instances can no longer race alembic.
 #   leadpilot-worker   Celery worker consuming every queue (app/workers).
+#   leadpilot-beat     Celery beat: enqueues the periodic sweeps (one instance).
 #   leadpilot-redis    Render Key Value (Redis): Celery broker + result
 #                      backend, rate-limit counters, brief locks.
 #
@@ -68,6 +69,26 @@ services:
     # --concurrency is the cap on simultaneous pipelines (each is one paid STT
     # + LLM run); raise it with the Sarvam/Gemini rate limits, not before.
     dockerCommand: celery -A app.workers.celery_app worker -Q default,stt,llm,translate,memory --concurrency=4 -l info
+    envVars:
+      - fromGroup: leadpilot-shared
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: leadpilot-redis
+          property: connectionString
+
+  # Exactly ONE beat instance. Without it nothing periodic ever runs: the
+  # 5-minute re-churn and escalation sweeps, the Google Sheets lead poll and
+  # the weekly drift report. Every scheduled task takes a Redis lock, so an
+  # accidental second beat during a deploy overlap is harmless, but keep
+  # numInstances at 1. Beat only enqueues; leadpilot-worker runs the tasks.
+  - type: worker
+    name: leadpilot-beat
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    numInstances: 1
+    dockerCommand: celery -A app.workers.beat beat -l info --schedule /tmp/celerybeat-schedule
     envVars:
       - fromGroup: leadpilot-shared
       - key: REDIS_URL
