@@ -191,6 +191,44 @@ def _authorized_session():
     return _session
 
 
+def _google_reason(res) -> tuple:
+    """(status, message, project) from a Google API error body, best effort."""
+    try:
+        err = (res.json() or {}).get("error") or {}
+    except ValueError:
+        return "", "", ""
+    project = ""
+    for detail in err.get("details") or []:
+        meta = detail.get("metadata") or {}
+        project = project or meta.get("consumer", "").replace("projects/", "") or meta.get("containerInfo", "")
+    return str(err.get("status") or ""), str(err.get("message") or ""), project
+
+
+def _access_error(res) -> str:
+    """A 403/404 has three different causes; say which one Google reported.
+
+    Sharing the sheet does not fix a disabled API, so a single "share it"
+    message sent founders in circles when the real fix was a console toggle.
+    """
+    status, message, project = _google_reason(res)
+    text = f"{status} {message}".lower()
+    if "has not been used" in text or "is disabled" in text or "service_disabled" in text:
+        where = f" for Google Cloud project {project}" if project else ""
+        return (
+            f"The Google Sheets API is turned off{where}. An administrator must enable it: "
+            "Google Cloud Console > APIs & Services > Library > Google Sheets API > Enable"
+            f"{' (https://console.cloud.google.com/apis/library/sheets.googleapis.com?project=' + project + ')' if project else ''}. "
+            "Then press Sync now again. Sharing the sheet does not fix this."
+        )
+    email = service_account_email() or "the LeadPilot service account"
+    if res.status_code == 404:
+        return f"Sheet not found (HTTP 404). Check the link. Google said: {message[:200] or 'not found'}"
+    return (
+        f"Can't open the sheet (HTTP 403). Share it with {email} as Viewer, and check the link and tab name."
+        + (f" Google said: {message[:200]}" if message else "")
+    )
+
+
 def _fetch_values(spreadsheet_id: str, a1_range: str) -> List[List[Any]]:
     from urllib.parse import quote
 
@@ -201,11 +239,7 @@ def _fetch_values(spreadsheet_id: str, a1_range: str) -> List[List[Any]]:
         timeout=30,
     )
     if res.status_code in (403, 404):
-        email = service_account_email() or "the LeadPilot service account"
-        raise SheetsConfigError(
-            f"Can't open the sheet (HTTP {res.status_code}). Share it with {email} as Viewer, "
-            "and check the link and tab name."
-        )
+        raise SheetsConfigError(_access_error(res))
     if res.status_code == 400:
         raise SheetsConfigError(f"Google rejected the sheet/tab name: {res.text[:300]}")
     res.raise_for_status()
