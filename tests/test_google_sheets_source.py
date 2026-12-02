@@ -270,3 +270,31 @@ def test_telecaller_cannot_sync(client, db_session, sheet_source):
     res = client.post(f"/api/lead-sources/{sheet_source['source']['id']}/sync",
                       headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 403
+
+
+def test_disabled_sheets_api_is_reported_as_such_not_as_a_sharing_problem():
+    from app.services.google_sheets import _access_error
+
+    class Res:
+        status_code = 403
+
+        def json(self):
+            return {"error": {"status": "PERMISSION_DENIED",
+                              "message": "Google Sheets API has not been used in project 123 before or it is disabled.",
+                              "details": [{"metadata": {"consumer": "projects/123"}}]}}
+
+    msg = _access_error(Res())
+    assert "turned off" in msg and "project 123" in msg and "Share it" not in msg
+
+
+def test_plain_permission_denied_still_says_share_it():
+    from app.services.google_sheets import _access_error
+
+    class Res:
+        status_code = 403
+
+        def json(self):
+            return {"error": {"status": "PERMISSION_DENIED", "message": "The caller does not have permission"}}
+
+    msg = _access_error(Res())
+    assert "Share it with" in msg and "does not have permission" in msg
