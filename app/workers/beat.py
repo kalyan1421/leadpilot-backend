@@ -8,7 +8,8 @@ that object) — this module only adds the schedule and imports the scheduled
 tasks so they are registered. Workers started with `-A app.workers.celery_app`
 also accept the app.workers.tasks_ops tasks: celery_app registers that module
 through OPTIONAL_TASK_MODULES. In production, beat runs as its own single
-instance (`leadpilot-beat` in render.yaml); it only enqueues.
+instance: embedded in the web container via RUN_WORKER_IN_WEB=1
+(scripts/start.sh runs `worker -B`), or `-B` on one dedicated worker.
 
 Times are UTC (celery_app sets timezone="UTC"); the comment on each entry
 gives the IST wall-clock time that was actually asked for.
