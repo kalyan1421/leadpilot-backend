@@ -4,27 +4,37 @@ phone recorded, not just calls placed through this app's own dialer button.
 Previously the app only ever knew about calls it placed itself (via its own
 Call button), with no direction, duration, or phone stored server-side at
 all. This module gives the phone's real call history somewhere to sync to.
+
+It is also where a call's OUTCOME lands (PRD P0 §5 R7): the one-tap
+disposition the telecaller picks when the call ends, and the retry that
+outcome schedules. The rules themselves live in app/services/dispositions.py —
+this module is the transport, so the mobile sheet, an offline sync and a
+founder correction all go through one set of rules.
 """
 
 import logging
 import re
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import List, Optional, Set
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
 from app.database import get_db
 from app.models import AudioCall, CallLog, Lead, User
+from app.services.dispositions import apply_disposition
 from app.utils.notifications import add_notification
 from app.schemas_call_log import (
+    CallDispositionRequest,
+    CallDispositionResponse,
     CallLogEntryResponse,
     CallLogListResponse,
     CallLogSyncRequest,
     CallLogSyncResponse,
+    ScheduledRetryResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,6 +52,48 @@ def _phone_digits(phone: Optional[str]) -> str:
     return digits[-10:] if len(digits) >= 10 else ""
 
 
+def _recorded_call_ids(db: Session, rows: List[CallLog], org_id: str) -> Set[str]:
+    """Which of this page's linked AudioCalls actually have a recording.
+
+    `has_audio` isn't a CallLog column — it's "the linked AudioCall actually
+    has audio". Resolved in ONE extra query over just this page's linked ids
+    rather than per row, so a 200-entry page stays two queries total.
+    """
+    audio_ids = {r.audio_call_id for r in rows if r.audio_call_id}
+    if not audio_ids:
+        return set()
+    return {
+        call_id
+        for (call_id,) in db.query(AudioCall.call_id).filter(
+            AudioCall.call_id.in_(audio_ids),
+            AudioCall.org_id == org_id,
+            AudioCall.audio_file_url.isnot(None),
+            AudioCall.audio_file_url != "",
+        )
+    }
+
+
+def _entries(db: Session, rows: List[CallLog], org_id: str) -> List[CallLogEntryResponse]:
+    """Serialise a page of call-log rows, dispositions included."""
+    with_audio = _recorded_call_ids(db, rows, org_id)
+    return [
+        CallLogEntryResponse(
+            id=r.id,
+            phone=r.phone,
+            direction=r.direction,
+            duration_seconds=r.duration_seconds,
+            called_at=r.called_at,
+            lead_id=r.lead_id,
+            audio_call_id=r.audio_call_id,
+            has_audio=r.audio_call_id in with_audio,
+            disposition=r.disposition,
+            disposition_at=r.disposition_at,
+            telecaller_id=r.telecaller_id,
+        )
+        for r in rows
+    ]
+
+
 @router.post("/sync", response_model=CallLogSyncResponse)
 def sync_call_log(
     payload: CallLogSyncRequest,
@@ -49,7 +101,12 @@ def sync_call_log(
     db: Session = Depends(get_db),
 ):
     """Upserts device call-log entries, keyed by (telecaller_id, device_call_id)
-    so a re-sync (app relaunch, retry) never duplicates a call already known."""
+    so a re-sync (app relaunch, retry) never duplicates a call already known.
+
+    An entry may carry the disposition the telecaller tapped while offline; it
+    is applied through the same rules as the live endpoint, and re-syncing an
+    already-tagged call is a no-op rather than a second retry.
+    """
     if not payload.entries:
         return CallLogSyncResponse(synced=0)
 
@@ -99,6 +156,7 @@ def sync_call_log(
     synced = 0
     new_entries = 0
     linked_entries = 0
+    pending_dispositions = []
     for entry in payload.entries:
         claimed = entry.lead_id if entry.lead_id in valid_lead_ids else None
         lead_id = claimed or lead_by_phone.get(_phone_digits(entry.phone))
@@ -109,23 +167,57 @@ def sync_call_log(
             row.called_at = entry.called_at
             row.lead_id = lead_id
         else:
-            db.add(
-                CallLog(
-                    id=str(uuid.uuid4()),
-                    org_id=current_user.org_id,
-                    telecaller_id=current_user.id,
-                    phone=entry.phone,
-                    direction=entry.direction,
-                    duration_seconds=entry.duration_seconds,
-                    called_at=entry.called_at,
-                    device_call_id=entry.device_call_id,
-                    lead_id=lead_id,
-                )
+            row = CallLog(
+                id=str(uuid.uuid4()),
+                org_id=current_user.org_id,
+                telecaller_id=current_user.id,
+                phone=entry.phone,
+                direction=entry.direction,
+                duration_seconds=entry.duration_seconds,
+                called_at=entry.called_at,
+                device_call_id=entry.device_call_id,
+                lead_id=lead_id,
             )
+            db.add(row)
             new_entries += 1
             if lead_id:
                 linked_entries += 1
+        if entry.disposition:
+            pending_dispositions.append((row, entry))
         synced += 1
+
+    # Dispositions after the rows exist: the retry rules read this lead's
+    # disposition history back out of the table (the no-answer ladder), so
+    # every row in this batch must be visible to that query first.
+    db.flush()
+    recorded = 0
+    scheduled = 0
+    for row, entry in pending_dispositions:
+        try:
+            outcome = apply_disposition(
+                db,
+                call_log=row,
+                actor=current_user,
+                disposition=entry.disposition,
+                follow_up_at=entry.follow_up_at,
+                note=entry.disposition_note,
+            )
+        except HTTPException as exc:
+            # One malformed entry must not cost the whole batch. The client
+            # syncs a queue it collected offline and cannot repair a rejected
+            # entry, so a 422 here would strand every good call behind it and
+            # loop forever. The call itself is still synced; only its outcome
+            # is dropped, and loudly.
+            logger.warning(
+                "call_log.sync dropped disposition %r on device_call_id=%s: %s",
+                entry.disposition, entry.device_call_id, exc.detail,
+            )
+            continue
+        if not outcome.already_recorded:
+            recorded += 1
+        if outcome.follow_up_created:
+            scheduled += 1
+
     if new_entries:
         add_notification(
             db,
@@ -142,12 +234,20 @@ def sync_call_log(
             actor_name=current_user.name,
         )
     db.commit()
-    return CallLogSyncResponse(synced=synced)
+    return CallLogSyncResponse(
+        synced=synced, dispositions_recorded=recorded, follow_ups_scheduled=scheduled
+    )
 
 
 @router.get("", response_model=CallLogListResponse)
 def list_call_log(
     direction: Optional[str] = Query(None, pattern="^(inbound|outbound|missed)$"),
+    disposition: Optional[str] = Query(
+        None, pattern="^(no_answer|busy|switched_off|wrong_number|call_back|connected)$"
+    ),
+    telecaller_id: Optional[str] = Query(
+        None, description="Founder/admin only: read another member's call history."
+    ),
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
     skip: int = Query(0, ge=0),
@@ -156,14 +256,36 @@ def list_call_log(
     db: Session = Depends(get_db),
 ):
     """A telecaller's own call history (org + telecaller scoped, mirroring
-    follow-ups) — the dialer-style 'all calls' list, with optional direction
-    and date-range filters."""
+    follow-ups) — the dialer-style 'all calls' list, with optional direction,
+    disposition and date-range filters.
+
+    A founder/admin may pass `telecaller_id` to read a member's list instead;
+    without it the endpoint still means "my calls" for every role, which is
+    what the mobile app has always asked it for.
+    """
+    subject_id = current_user.id
+    if telecaller_id and telecaller_id != current_user.id:
+        if current_user.role not in ("founder", "admin"):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, detail="Only a founder can read another member's calls"
+            )
+        member = (
+            db.query(User.id)
+            .filter(User.id == telecaller_id, User.org_id == current_user.org_id)
+            .first()
+        )
+        if member is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Telecaller not found")
+        subject_id = telecaller_id
+
     filters = [
         CallLog.org_id == current_user.org_id,
-        CallLog.telecaller_id == current_user.id,
+        CallLog.telecaller_id == subject_id,
     ]
     if direction:
         filters.append(CallLog.direction == direction)
+    if disposition:
+        filters.append(CallLog.disposition == disposition)
     if start_date:
         filters.append(CallLog.called_at >= start_date)
     if end_date:
@@ -171,37 +293,86 @@ def list_call_log(
 
     query = db.query(CallLog).filter(and_(*filters))
     total = query.count()
-    rows = (
-        query.order_by(CallLog.called_at.desc()).offset(skip).limit(limit).all()
+    rows = query.order_by(CallLog.called_at.desc()).offset(skip).limit(limit).all()
+    return CallLogListResponse(calls=_entries(db, rows, current_user.org_id), total=total)
+
+
+@router.get("/lead/{lead_id}", response_model=CallLogListResponse)
+def list_lead_call_log(
+    lead_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Every logged call on one lead, whoever made it — the call half of the
+    lead timeline, with each call's outcome.
+
+    Org-wide by design: the founder's question is "what has happened to this
+    lead", and a per-telecaller filter would hide the reassignment history that
+    makes the answer useful. Telecaller scoping still applies to reaching the
+    lead at all (an org with strict scoping on refuses a lead that isn't
+    theirs), exactly as the lead-detail endpoints do.
+    """
+    from app.services.leads_intel import scoping_active  # local: avoids an import cycle
+
+    lead = (
+        db.query(Lead)
+        .filter(Lead.id == lead_id, Lead.org_id == current_user.org_id)
+        .first()
     )
+    if lead is None or (scoping_active(current_user) and lead.assigned_to != current_user.id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Lead not found")
 
-    # has_audio isn't a CallLog column — it's "the linked AudioCall actually has
-    # a recording". Resolved in ONE extra query over just this page's linked
-    # ids rather than per row, so a 200-entry page stays two queries total.
-    audio_ids = {r.audio_call_id for r in rows if r.audio_call_id}
-    with_audio: set = set()
-    if audio_ids:
-        with_audio = {
-            call_id
-            for (call_id,) in db.query(AudioCall.call_id).filter(
-                AudioCall.call_id.in_(audio_ids),
-                AudioCall.org_id == current_user.org_id,
-                AudioCall.audio_file_url.isnot(None),
-                AudioCall.audio_file_url != "",
-            )
-        }
+    query = db.query(CallLog).filter(
+        CallLog.org_id == current_user.org_id, CallLog.lead_id == lead.id
+    )
+    total = query.count()
+    rows = query.order_by(CallLog.called_at.desc()).limit(limit).all()
+    return CallLogListResponse(calls=_entries(db, rows, current_user.org_id), total=total)
 
-    calls = [
-        CallLogEntryResponse(
-            id=r.id,
-            phone=r.phone,
-            direction=r.direction,
-            duration_seconds=r.duration_seconds,
-            called_at=r.called_at,
-            lead_id=r.lead_id,
-            audio_call_id=r.audio_call_id,
-            has_audio=r.audio_call_id in with_audio,
-        )
-        for r in rows
-    ]
-    return CallLogListResponse(calls=calls, total=total)
+
+@router.post("/{call_log_id}/disposition", response_model=CallDispositionResponse)
+def set_disposition(
+    call_log_id: str,
+    payload: CallDispositionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """The call-end sheet's one tap: record the outcome and schedule its retry.
+
+    Idempotent by the stored outcome — tapping the same disposition again (a
+    double tap, a retried request) returns the same state and never schedules a
+    second reminder. Skipping the sheet entirely is a supported outcome: this
+    endpoint simply isn't called, and `disposition` stays NULL.
+    """
+    row = db.query(CallLog).filter(
+        CallLog.id == call_log_id, CallLog.org_id == current_user.org_id
+    ).first()
+    # A founder correcting a mis-tapped outcome from the web is legitimate; one
+    # telecaller tagging another's call is not.
+    if row is None or (
+        row.telecaller_id != current_user.id and current_user.role not in ("founder", "admin")
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Call not found")
+
+    outcome = apply_disposition(
+        db,
+        call_log=row,
+        actor=current_user,
+        disposition=payload.disposition,
+        follow_up_at=payload.follow_up_at,
+        note=payload.note,
+    )
+    db.commit()
+    db.refresh(row)
+    follow_up = outcome.follow_up
+    return CallDispositionResponse(
+        call_log_id=row.id,
+        disposition=row.disposition,
+        disposition_at=row.disposition_at,
+        follow_up=ScheduledRetryResponse.model_validate(follow_up) if follow_up else None,
+        follow_up_created=outcome.follow_up_created,
+        already_recorded=outcome.already_recorded,
+        flagged_for_review=outcome.flagged_for_review,
+        excluded_from_scoring=outcome.excluded_from_scoring,
+    )

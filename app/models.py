@@ -374,6 +374,28 @@ class Lead(Base):
     # or by hand from either app.
     client_since = Column(DateTime(timezone=True), nullable=True, index=True)
 
+    # When this lead was last ASSIGNED to its current owner. Deliberately not
+    # `updated_at`: that moves on every edit, enrichment, stage change and
+    # analysis write, so it can never answer "how long has this sat unworked?"
+    # — the question the speed-to-lead SLA and the re-churn sweep both ask.
+    # NULL means "assigned before this column existed" (the migration backfills
+    # from created_at) or "never assigned".
+    assigned_at = Column(DateTime(timezone=True), nullable=True, index=True)
+
+    # Ad-platform click identifiers captured at ingest: {lead_id, fbclid,
+    # gclid, gbraid, wbraid}. Nothing reads this yet — it exists because an
+    # offline conversion upload must say WHICH CLICK converted, and these
+    # identifiers only ever exist at the moment of capture. Capturing them
+    # late is impossible, so they are stored from the first inbound lead even
+    # though the feature that consumes them ships a phase later.
+    ad_click_ids = Column(JSON, nullable=True)
+
+    # Do-not-disturb. A DND lead stays VISIBLE — hiding it invites someone to
+    # re-add the same number from another source and call it anyway — but is
+    # never served by the calling queue, and the UI says why. Survives
+    # re-capture: a fresh enquiry for a DND number does not clear this.
+    dnd = Column(Boolean, nullable=False, default=False)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -515,6 +537,14 @@ class CallLog(Base):
     device_call_id = Column(String(128), nullable=True, index=True)
     audio_call_id = Column(String(255), ForeignKey("audio_calls.call_id"), nullable=True, index=True)
     lead_id = Column(String(255), ForeignKey("leads.id"), nullable=True, index=True)
+
+    # One-tap outcome the telecaller picked when the call ended:
+    # no_answer / busy / switched_off / wrong_number / call_back / connected.
+    # NULLABLE and never back-filled: the overwhelming majority of existing
+    # rows predate the concept, and inventing a disposition for them would be
+    # a guess dressed as data. NULL honestly means "nobody said".
+    disposition = Column(String(30), nullable=True, index=True)
+    disposition_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
@@ -681,6 +711,25 @@ class ClientVisit(Base):
     org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
     lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
 
+    # scheduled | confirmed | attended | no_show | cancelled.
+    #
+    # This table used to mean exactly one thing: "a visit that happened, and
+    # was paid for". Booking now lives here too, which means every reader that
+    # sums money or asks "when were they last in" MUST filter to 'attended' —
+    # see app/services/leads_board.py's money-per-lead query. An unfiltered
+    # scheduled visit would both inflate lifetime_value and push last_visit_at
+    # into the FUTURE, which silences the recall engine for that client.
+    #
+    # Defaulted to 'attended' and backfilled as 'attended' precisely so the
+    # legacy meaning of every existing row is preserved exactly.
+    status = Column(String(20), nullable=False, default="attended", index=True)
+
+    # When the visit is BOOKED for. NULL for rows created the old way (logged
+    # after the fact). `visited_at` remains the record of when it actually
+    # happened, so a visit booked for Tuesday and attended on Wednesday tells
+    # the truth about both.
+    scheduled_at = Column(DateTime(timezone=True), nullable=True, index=True)
+
     visited_at = Column(DateTime(timezone=True), nullable=False, index=True)
     # What they ACTUALLY paid, which routinely isn't the sum of the list prices
     # — packages, discounts, part payments. Nullable: a consultation or a
@@ -762,6 +811,404 @@ class ClientVisitService(Base):
 
     def __repr__(self):
         return f"<ClientVisitService(name='{self.service_name}', visit_id='{self.visit_id}')>"
+
+
+# ---------------------------------------------------------------------------
+# Lead capture, routing and consent  (PRD_P0_PARITY R1-R5, R24a)
+# ---------------------------------------------------------------------------
+
+
+class LeadSource(Base):
+    """One configured inbound channel for an org — a webhook, a spreadsheet,
+    an ad platform, a portal.
+
+    Every source, without exception, funnels into `create_lead_row()`. That is
+    a deliberate constraint rather than an implementation detail: dedupe,
+    round-robin assignment, provenance and notification all live there, so a
+    source that wrote leads directly would silently bypass every one of them.
+    """
+
+    __tablename__ = "lead_sources"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+
+    # 'webhook' | 'google_sheets' | 'meta_lead_ads' | 'google_lead_forms' |
+    # 'indiamart' | 'justdial' | '99acres' | 'magicbricks' | 'housing'
+    kind = Column(String(40), nullable=False)
+    label = Column(String(160), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True)
+
+    config = Column(JSON, nullable=True)      # per-adapter: page id, sheet id, credentials
+    # Inbound webhook secret, stored HASHED. A source token is a credential:
+    # anyone holding it can create leads in this org.
+    secret_hash = Column(String(255), nullable=True)
+    # Public, non-secret identifier that appears in the ingest URL.
+    ingest_token = Column(String(64), nullable=True, unique=True, index=True)
+
+    # {source field: lead field}. Seeded from the CSV importer's header
+    # aliases so a founder rarely has to map anything by hand.
+    field_map = Column(JSON, nullable=True)
+
+    # Observability the founder can actually act on. A source that quietly
+    # stopped delivering is the single worst failure mode here — it looks
+    # exactly like "business is slow".
+    last_sync_at = Column(DateTime(timezone=True), nullable=True)
+    last_error = Column(Text, nullable=True)
+    last_error_at = Column(DateTime(timezone=True), nullable=True)
+    # Watermark for pull-based adapters (Sheets row cursor, portal page token).
+    sync_cursor = Column(String(255), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_lead_sources_org_kind", "org_id", "kind"),)
+
+    def __repr__(self):
+        return f"<LeadSource(kind='{self.kind}', label='{self.label}', enabled={self.enabled})>"
+
+
+class LeadEnquiry(Base):
+    """One inbound enquiry attached to a lead — including the 2nd, 3rd and 9th
+    time the same person fills in a form.
+
+    Why a child table and not a counter on the lead: a re-enquiry carries its
+    own source, its own timestamp and its own payload. "Came from Meta in
+    March, then from the website in September" is the answer a founder wants,
+    and a counter cannot give it. `payload` is also the stored evidence of how
+    the person was obtained, which is what makes lawful basis answerable
+    rather than assumed.
+    """
+
+    __tablename__ = "lead_enquiries"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
+    source_id = Column(String(255), ForeignKey("lead_sources.id"), nullable=True, index=True)
+
+    source = Column(String(50), nullable=True)     # snapshot; survives source deletion
+    received_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    payload = Column(JSON, nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_lead_enquiries_lead_received", "lead_id", "received_at"),)
+
+    def __repr__(self):
+        return f"<LeadEnquiry(lead_id='{self.lead_id}', source='{self.source}')>"
+
+
+class AutomationRule(Base):
+    """One ordered match-then-act rule. Serves BOTH lead assignment and the
+    founder's preset automations.
+
+    Named `automation_rules`, not `assignment_rules`, deliberately: the spec
+    requires assignment and automation to share one evaluator, and a table
+    called "assignment" that also sends notifications would mislead every
+    future reader. Assignment is simply the rule whose trigger is
+    `lead_created` and whose action is `assign`.
+
+    Building a second rule engine beside this one is the documented way to end
+    up with two half-working rule systems that disagree.
+    """
+
+    __tablename__ = "automation_rules"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+
+    name = Column(String(160), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True)
+    # First match wins, so order is semantics, not presentation.
+    position = Column(Integer, nullable=False, default=0)
+
+    # 'lead_created' | 'verdict_set' | 'stage_changed' | 'disposition_logged' |
+    # 're_enquiry' | 'sla_breached'
+    trigger = Column(String(40), nullable=False, default="lead_created")
+    # ANDed conditions: {source, language, service, value_min, value_max, ...}
+    match = Column(JSON, nullable=True)
+    # {type: assign|notify|prepare_whatsapp|schedule_follow_up|tag, ...}
+    #
+    # NOTE `prepare_whatsapp`, never `send_whatsapp`. On the current transport
+    # a rule can only PREPARE a message for a one-tap send; naming it "send"
+    # would have founders believing messages go out on their own.
+    action = Column(JSON, nullable=False)
+
+    # Guards evaluated before the action: {working_hours: {...},
+    # require_checked_in: bool, timezone: str}
+    guards = Column(JSON, nullable=True)
+
+    created_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    __table_args__ = (
+        Index("ix_automation_rules_org_trigger_position", "org_id", "trigger", "position"),
+    )
+
+    def __repr__(self):
+        return f"<AutomationRule(name='{self.name}', trigger='{self.trigger}', enabled={self.enabled})>"
+
+
+class LeadAssignmentChange(Base):
+    """Audit trail for ownership, mirroring what LeadStageChange does for the
+    pipeline.
+
+    Without this, a re-churn is indistinguishable from a founder reassigning by
+    hand, and "why is this lead suddenly mine?" has no answer. `reason` is what
+    makes an automated reassignment defensible to the telecaller who lost the
+    lead.
+    """
+
+    __tablename__ = "lead_assignment_changes"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
+
+    from_user_id = Column(String(255), ForeignKey("users.id"), nullable=True)
+    to_user_id = Column(String(255), ForeignKey("users.id"), nullable=True)
+    # 'rule' | 'rechurn' | 'manual' | 'pool_retry' | 'self'
+    reason = Column(String(30), nullable=False)
+    rule_id = Column(String(255), ForeignKey("automation_rules.id"), nullable=True)
+    note = Column(Text, nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_lead_assignment_changes_lead_created", "lead_id", "created_at"),)
+
+    def __repr__(self):
+        return f"<LeadAssignmentChange(lead_id='{self.lead_id}', reason='{self.reason}')>"
+
+
+class OrgDndEntry(Base):
+    """A number this org must not call, keyed on the same normalised phone form
+    used for lead contact_key so a DND match cannot be defeated by formatting.
+
+    Kept org-scoped rather than global: a DND request is made to a business,
+    not to the platform, and one org's suppression list is not another's.
+    """
+
+    __tablename__ = "org_dnd_entries"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+
+    phone = Column(String(40), nullable=False, index=True)
+    reason = Column(String(160), nullable=True)
+    source = Column(String(40), nullable=True)     # 'manual' | 'request' | 'import'
+
+    created_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (UniqueConstraint("org_id", "phone", name="uq_org_dnd_org_phone"),)
+
+    def __repr__(self):
+        return f"<OrgDndEntry(org_id='{self.org_id}', phone='{self.phone}')>"
+
+
+# ---------------------------------------------------------------------------
+# Outbound touchpoints and file sharing  (R8, R13)
+# ---------------------------------------------------------------------------
+
+
+class WhatsappTemplate(Base):
+    """A reusable message body the telecaller can fire in one tap.
+
+    On the current transport this builds a wa.me deep link — WhatsApp opens
+    pre-filled and the human presses send. That is why nothing here models
+    approval status or delivery: neither exists without a Business API
+    provider, and modelling them would imply guarantees we cannot make.
+    """
+
+    __tablename__ = "whatsapp_templates"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+
+    name = Column(String(160), nullable=False)
+    body = Column(Text, nullable=False)            # supports {{lead_name}} style placeholders
+    attachment_url = Column(Text, nullable=True)
+    position = Column(Integer, nullable=False, default=0)
+    archived_at = Column(DateTime(timezone=True), nullable=True)
+
+    created_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    def __repr__(self):
+        return f"<WhatsappTemplate(name='{self.name}')>"
+
+
+class LeadTouchpoint(Base):
+    """A non-call interaction with a lead, for the unified timeline.
+
+    `kind='whatsapp_shared'` is named for exactly what we know: the telecaller
+    opened WhatsApp with this message prepared. We do NOT know they pressed
+    send, and there is no delivery or read receipt on this transport. Anything
+    surfacing this count must say "Shared" — calling it "Sent" or "Delivered"
+    turns an honest number into a false one.
+    """
+
+    __tablename__ = "lead_touchpoints"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
+    user_id = Column(String(255), ForeignKey("users.id"), nullable=True, index=True)
+
+    # 'whatsapp_shared' | 'sms_shared' | 'file_shared' | 'file_opened' | 'note'
+    kind = Column(String(40), nullable=False)
+    channel = Column(String(20), nullable=True)
+    summary = Column(Text, nullable=True)
+    extra = Column(JSON, nullable=True)
+    occurred_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+    template_id = Column(String(255), ForeignKey("whatsapp_templates.id"), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_lead_touchpoints_lead_occurred", "lead_id", "occurred_at"),)
+
+    def __repr__(self):
+        return f"<LeadTouchpoint(lead_id='{self.lead_id}', kind='{self.kind}')>"
+
+
+class OrgFile(Base):
+    """A brochure, price list or location pin an org shares with prospects."""
+
+    __tablename__ = "org_files"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+
+    label = Column(String(160), nullable=False)
+    kind = Column(String(40), nullable=True)       # 'brochure' | 'price_list' | 'location' | ...
+    url = Column(Text, nullable=False)
+    archived_at = Column(DateTime(timezone=True), nullable=True)
+
+    created_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    def __repr__(self):
+        return f"<OrgFile(label='{self.label}', kind='{self.kind}')>"
+
+
+class FileShare(Base):
+    """One file sent to one lead, with its own token.
+
+    A token per share — never per file — is what makes "Ravi opened the
+    brochure" attributable. A shared token would only ever tell us that
+    somebody, somewhere, opened something.
+
+    Note the asymmetry this table records honestly: the SEND is untracked (the
+    human presses send inside WhatsApp), but the OPEN is fully tracked, because
+    the link is ours.
+    """
+
+    __tablename__ = "file_shares"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
+    file_id = Column(String(255), ForeignKey("org_files.id"), nullable=False, index=True)
+    telecaller_id = Column(String(255), ForeignKey("users.id"), nullable=True, index=True)
+
+    token = Column(String(64), nullable=False, unique=True, index=True)
+    shared_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    first_opened_at = Column(DateTime(timezone=True), nullable=True)
+    last_opened_at = Column(DateTime(timezone=True), nullable=True)
+    open_count = Column(Integer, nullable=False, default=0)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    def __repr__(self):
+        return f"<FileShare(lead_id='{self.lead_id}', file_id='{self.file_id}', opens={self.open_count})>"
+
+
+# ---------------------------------------------------------------------------
+# Ad spend and conversion attribution  (R16, R17)
+# ---------------------------------------------------------------------------
+
+
+class CampaignSpend(Base):
+    """What an org spent on a source over a period.
+
+    Entered by hand today and read through a SpendSource interface, so an API
+    adapter can replace manual entry later without touching a single line of
+    the ROI arithmetic. Audit-stamped because a cost-per-acquisition figure is
+    only as trustworthy as the provenance of its denominator.
+    """
+
+    __tablename__ = "campaign_spend"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+
+    source = Column(String(50), nullable=False, index=True)     # matches Lead.source
+    campaign_label = Column(String(160), nullable=True)
+    period_start = Column(Date, nullable=False, index=True)
+    period_end = Column(Date, nullable=False)
+    amount = Column(Integer, nullable=False)
+    currency = Column(String(8), nullable=False, default="INR")
+    entered_by = Column(String(255), ForeignKey("users.id"), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_campaign_spend_org_source_period", "org_id", "source", "period_start"),)
+
+    def __repr__(self):
+        return f"<CampaignSpend(source='{self.source}', amount={self.amount})>"
+
+
+class ConversionUpload(Base):
+    """One attempt to report a closed-won lead back to an ad platform.
+
+    A row per (lead, platform) rather than a flag on the lead, because the two
+    platforms succeed and fail independently, and because an upload needs its
+    own retry state.
+
+    `payload_hash` is what makes this idempotent: reopening and re-closing a
+    lead must never double-report a conversion. `matched_by` records whether we
+    had a real click id or fell back to hashed contact data, which is the
+    difference between good attribution and approximate attribution — and the
+    founder deserves to know which they are looking at.
+
+    No plaintext PII is ever stored here or sent: contact data is SHA-256
+    hashed after normalisation.
+    """
+
+    __tablename__ = "conversion_uploads"
+
+    id = Column(String(255), primary_key=True, index=True)
+    org_id = Column(String(255), ForeignKey("organizations.id"), nullable=False, index=True)
+    lead_id = Column(String(255), ForeignKey("leads.id"), nullable=False, index=True)
+
+    platform = Column(String(20), nullable=False)               # 'meta' | 'google'
+    status = Column(String(20), nullable=False, default="pending")  # pending/sent/failed/skipped
+    matched_by = Column(String(20), nullable=True)              # 'click_id' | 'hashed_contact'
+    skip_reason = Column(String(60), nullable=True)             # 'dnd' | 'no_basis' | 'disabled'
+
+    attempt_count = Column(Integer, nullable=False, default=0)
+    payload_hash = Column(String(64), nullable=True, index=True)
+    last_error = Column(Text, nullable=True)
+    uploaded_at = Column(DateTime(timezone=True), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("lead_id", "platform", "payload_hash", name="uq_conversion_lead_platform_payload"),
+    )
+
+    def __repr__(self):
+        return f"<ConversionUpload(lead_id='{self.lead_id}', platform='{self.platform}', status='{self.status}')>"
+
+
 
 from app.models_llm import LlmGeneration  # noqa: E402,F401
 

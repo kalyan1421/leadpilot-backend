@@ -37,7 +37,10 @@ KANBAN_STAGES = [
 TERMINAL_STAGES = ["Closed Won", "Closed Lost", "Junk"]
 
 # Built-in alert/status thresholds — used when an org hasn't set its own
-# alert_config (settings → Alert Configuration). Keys mirror schemas_auth.AlertConfig.
+# alert_config (settings → Alert Configuration). The original keys mirror
+# schemas_auth.AlertConfig; the R4/R5 routing keys at the bottom do not yet
+# (see the comment there), so they are engine defaults until that schema
+# catches up.
 ALERT_DEFAULTS: Dict[str, int] = {
     "wastage_days": 3,
     "zombie_days": 7,
@@ -49,6 +52,50 @@ ALERT_DEFAULTS: Dict[str, int] = {
     # point for a clinic, tunable per org — hair and skin treatment cycles
     # differ a lot.
     "recall_days": 90,
+
+    # --- Routing SLA, re-churn and escalations (PRD_P0_PARITY R4/R5) -------
+    #
+    # Every value below is minutes-or-count and merges through
+    # `merge_alert_config` like the rest, so an org tunes them in the same
+    # blob. They do NOT yet appear on `schemas_auth.AlertConfig`, which means
+    # the settings PATCH silently drops them — until that schema gains the
+    # fields, these are engine defaults, not founder-editable. Stated here
+    # rather than discovered later by a founder whose saved value vanished.
+
+    # How long a lead may sit with its owner, uncalled, before the re-churn
+    # sweep takes it off them. 60 is a starting number, not a client-agreed
+    # one (PRD open question 4) — it is deliberately generous, because the
+    # cost of re-churning too eagerly is a telecaller losing a lead they were
+    # about to call.
+    "first_call_sla_minutes": 60,
+
+    # How many times ONE lead may be taken off someone before the sweep stops
+    # circulating it and escalates to the founder instead. Without a cap a
+    # lead nobody wants to call tours the floor forever, generating a push per
+    # lap.
+    "rechurn_max_cycles": 2,
+
+    # PER-ORG KILL SWITCH for the re-churn sweep. 0 = off, and off is the
+    # default deliberately: the sweep un-assigns leads, and the migration that
+    # backfills `leads.assigned_at` must have run against an org's data before
+    # it is pointed at that org. The backfill ships in kk0d1e2f3g4h, so this is
+    # belt and braces — but the failure it guards against (re-churning an
+    # entire existing book on deploy day) is not one you can undo.
+    "rechurn_enabled": 0,
+
+    # Speed-to-lead: minutes from arrival to first call attempt before the
+    # founder is told. 0 disables the escalation entirely.
+    "speed_to_lead_minutes": 30,
+
+    # Minutes a missed inbound call may go un-returned before the founder is
+    # told. 0 disables it.
+    "missed_call_minutes": 15,
+
+    # Hard ceiling on escalations raised for one org in one hour. Importing
+    # 500 uncalled leads must not emit 500 pushes — past this many, the sweep
+    # stops raising and says so in its summary rather than quietly flooding a
+    # phone.
+    "escalation_hourly_max": 20,
 }
 
 # Default bound on the call-derived aggregates that still have to read a JSON

@@ -61,13 +61,19 @@ def get_call(
 
 @router.get("/{call_id}/audio")
 def download_audio(
+    request: Request,
     call_id: str,
     redirect: bool = False,
     db: Session = Depends(get_db),
     current_user=Depends(_get_current_user),
 ):
     """Serve the audio: streamed through the API by default; with `?redirect=1`
-    and a backend that can sign (Supabase), 302 to a short-lived signed URL."""
+    and a backend that can sign (Supabase), 302 to a short-lived signed URL.
+
+    Byte ranges are honoured. Media players scrub by asking for one, and a
+    response with no `Accept-Ranges` is treated as unseekable — the in-app
+    player's slider does nothing on a recording served without this.
+    """
     call = calls_service.require_call(db, call_id, current_user)
     audio = calls_service.resolve_audio_for_download(call, db)
     if redirect:
@@ -78,8 +84,24 @@ def download_audio(
     headers = {
         "Content-Disposition": f"attachment; filename={call_id}.{audio.ext}",
         "Cache-Control": "public, max-age=3600",
+        "Accept-Ranges": "bytes",
     }
     length = calls_service.stream_length(stream)
+    try:
+        span = calls_service.parse_range(request.headers.get("range"), length)
+    except HTTPException:
+        stream.close()  # nothing downstream will consume the generator
+        raise
+    if span is not None:
+        first, last = span
+        headers["Content-Range"] = f"bytes {first}-{last}/{length}"
+        headers["Content-Length"] = str(last - first + 1)
+        return StreamingResponse(
+            calls_service.iter_stream(stream, start=first, end=last),
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=audio.content_type,
+            headers=headers,
+        )
     if length is not None:
         headers["Content-Length"] = str(length)
     return StreamingResponse(calls_service.iter_stream(stream), media_type=audio.content_type, headers=headers)

@@ -106,6 +106,15 @@ class Settings(BaseSettings):
     firebase_service_account_file: Optional[str] = None
     firebase_service_account_json: Optional[str] = None
 
+    # Google Sheets lead sources (app/services/google_sheets.py). The service
+    # account a founder shares their sheet with. Unset -> the Firebase service
+    # account above is reused; either way the Google Sheets API must be enabled
+    # on that account's Google Cloud project.
+    google_sheets_service_account_file: Optional[str] = None
+    google_sheets_service_account_json: Optional[str] = None
+    # How often beat polls every enabled sheet source, in minutes.
+    google_sheets_poll_minutes: int = 2
+
     # Error reporting (Sentry). Unset -> never initialised, so local/dev/test
     # boots are unaffected. Environment defaults to "production" in app/main.py
     # so a forgotten SENTRY_ENVIRONMENT never files prod errors under "dev".

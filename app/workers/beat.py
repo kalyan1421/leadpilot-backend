@@ -6,8 +6,10 @@
 Both point at the SAME Celery app as app.workers.celery_app (`app` below is
 that object) — this module only adds the schedule and imports the scheduled
 tasks so they are registered. Workers started with `-A app.workers.celery_app`
-keep working for the pipeline tasks but will reject `leadpilot.weekly_drift_report`
-as unknown, because `celery_app.conf.imports` lists only app.workers.tasks;
+keep working for the pipeline tasks but will reject every task defined in
+app.workers.tasks_ops (`leadpilot.weekly_drift_report`,
+`leadpilot.rechurn_stale_assignments`, `leadpilot.escalation_sweep`) as
+unknown, because `celery_app.conf.imports` lists only app.workers.tasks;
 either start them from here or add "app.workers.tasks_ops" to that tuple.
 
 Times are UTC (celery_app sets timezone="UTC"); the comment on each entry
@@ -19,13 +21,51 @@ from __future__ import annotations
 from celery.schedules import crontab
 
 import app.workers.tasks_ops  # noqa: F401 — registers leadpilot.weekly_drift_report
+from app.config import settings
 from app.workers.celery_app import celery_app
+
+# How often the two routing sweeps ask their question. Five minutes is a
+# deliberate compromise: the SLA they enforce is measured in tens of minutes,
+# so a finer interval buys no accuracy, and a coarser one means a founder
+# waits up to that long to hear about a breach. Each run is a handful of
+# indexed queries per org against a capped batch.
+SWEEP_INTERVAL_MINUTES = 5
 
 BEAT_SCHEDULE = {
     # Monday 03:00 IST == Sunday 21:30 UTC.
     "weekly-drift-report": {
         "task": "leadpilot.weekly_drift_report",
         "schedule": crontab(minute=30, hour=21, day_of_week="sun"),
+        "options": {"queue": "default"},
+    },
+    # R4 — take stale leads off owners who never called them.
+    #
+    # SCHEDULED, BUT INERT until an org opts in: the task itself skips every
+    # org whose `alert_config.rechurn_enabled` is 0, which is the default. The
+    # entry is registered now rather than later so enabling an org is a config
+    # change a founder can make, not a deploy — and so the schedule cannot be
+    # forgotten once the data is ready. See run_rechurn_sweep's docstring for
+    # why this particular task needs a flag when none of the others do.
+    "rechurn-stale-assignments": {
+        "task": "leadpilot.rechurn_stale_assignments",
+        "schedule": crontab(minute=f"*/{SWEEP_INTERVAL_MINUTES}"),
+        "options": {"queue": "default"},
+    },
+    # R5 — tell the founder about speed-to-lead and unreturned missed calls.
+    # Offset by two minutes from the re-churn sweep on purpose: run together,
+    # a lead re-churned at minute 0 would be examined by the escalation sweep
+    # in the same instant, and the two would race for the same rows.
+    "escalation-sweep": {
+        "task": "leadpilot.escalation_sweep",
+        "schedule": crontab(minute=f"2-59/{SWEEP_INTERVAL_MINUTES}"),
+        "options": {"queue": "default"},
+    },
+    # R1a — pull new rows from every enabled Google Sheets lead source and
+    # turn them into leads (+ notifications). A plain interval rather than a
+    # crontab so any GOOGLE_SHEETS_POLL_MINUTES works, not just divisors of 60.
+    "sync-google-sheets": {
+        "task": "leadpilot.sync_google_sheets",
+        "schedule": max(1, settings.google_sheets_poll_minutes) * 60.0,
         "options": {"queue": "default"},
     },
 }
