@@ -3,7 +3,7 @@
 from enum import Enum
 from typing import Annotated, List, Optional
 
-from pydantic import AfterValidator, BaseModel, EmailStr, Field
+from pydantic import model_validator, AfterValidator, BaseModel, EmailStr, Field
 
 
 class Role(str, Enum):
@@ -163,6 +163,10 @@ class OrgProfileRequest(BaseModel):
     strict_lead_scoping: Optional[bool] = None
     # Digits only, e.g. "1" (US) or "91" (India). Applied to bare local numbers.
     default_country_code: Optional[str] = Field(None, pattern=r"^[1-9][0-9]{0,3}$")
+    # Display-ID format. Letters, digits and hyphens; null = derived default.
+    lead_id_prefix: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,19}$")
+    client_id_prefix: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,19}$")
+    id_digits: Optional[int] = Field(None, ge=3, le=8)
 
 
 class OrgProfileResponse(BaseModel):
@@ -185,6 +189,21 @@ class OrgProfileResponse(BaseModel):
     alert_config: Optional[AlertConfig] = None
     strict_lead_scoping: bool = False
     default_country_code: Optional[str] = None
+    lead_id_prefix: Optional[str] = None
+    client_id_prefix: Optional[str] = None
+    id_digits: Optional[int] = None
+    effective_lead_id_prefix: Optional[str] = None
+    effective_client_id_prefix: Optional[str] = None
+    effective_id_digits: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _effective_ids(self):
+        from app.utils import lead_ids
+
+        self.effective_lead_id_prefix = lead_ids.lead_prefix(self)
+        self.effective_client_id_prefix = lead_ids.client_prefix(self)
+        self.effective_id_digits = lead_ids.id_digits(self)
+        return self
 
     class Config:
         from_attributes = True

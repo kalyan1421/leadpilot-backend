@@ -42,7 +42,7 @@ from app.models import AudioCall, FollowUp, Lead, LeadAnalysis, LeadEnquiry, Org
 # this module to call time, so the suppression check can live on the lead
 # creation path without the two modules importing each other at start-up.
 from app.services import dnd as dnd_service
-from app.utils.lead_ids import lead_display_id
+from app.utils.lead_ids import client_display_id, lead_display_id
 from app.utils.lead_intelligence import (
     call_sentiment_label,
     inbox_header,
@@ -868,7 +868,8 @@ def create_lead(db: Session, current_user, payload: Dict[str, Any]) -> Dict[str,
         "contact_key": result.contact_key,
         "name": lead.name,
         "status": "new",
-        "display_id": lead_display_id(current_user.organization.slug, lead.id),
+        "display_id": lead_display_id(current_user.organization, lead),
+        "client_display_id": client_display_id(current_user.organization, lead),
         "created": True,
         "restored": restored,
     }

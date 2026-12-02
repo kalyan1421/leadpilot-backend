@@ -58,7 +58,7 @@ from app.models import (
     User,
 )
 from app.services.dashboard_common import KANBAN_STAGES, aware, merge_alert_config
-from app.utils.lead_ids import lead_display_id
+from app.utils.lead_ids import client_display_id, lead_display_id
 from app.utils.memory_bubble import contact_key_from_call_id
 from app.utils.notifications import add_notification
 from app.utils.push_notifications import send_push_to_user
@@ -313,7 +313,8 @@ def board(db: Session, user: User, *, limit: Optional[int] = BOARD_DEFAULT_LIMIT
         last_visit = row_money["last_visit_at"] if row_money else None
         out.append({
             "id": lead.id,
-            "display_id": lead_display_id(org_slug, lead.id),
+            "display_id": lead_display_id(org, lead),
+            "client_display_id": client_display_id(org, lead),
             "name": lead.name or lead.contact_key,
             "phone": lead.phone,
             "reason": lead.reason,
@@ -357,7 +358,7 @@ def board(db: Session, user: User, *, limit: Optional[int] = BOARD_DEFAULT_LIMIT
 def archived(db: Session, user: User, *, limit: Optional[int] = BOARD_DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
     """The archive bin — what `restore_lead` is reachable from."""
     org_id = user.org_id
-    org_slug = user.organization.slug if user.organization else None
+    org = user.organization
     query = (
         db.query(Lead)
         .execution_options(**{INCLUDE_ARCHIVED_LEADS: True})
@@ -375,7 +376,8 @@ def archived(db: Session, user: User, *, limit: Optional[int] = BOARD_DEFAULT_LI
         "leads": [
             {
                 "id": lead.id,
-                "display_id": lead_display_id(org_slug, lead.id),
+                "display_id": lead_display_id(org, lead),
+                "client_display_id": client_display_id(org, lead),
                 "name": lead.name or lead.contact_key,
                 "phone": lead.phone,
                 "source": lead.source,
@@ -716,7 +718,8 @@ def lead_detail(db: Session, user: User, lead_id: str) -> Dict[str, Any]:
 
     return {
         "id": lead.id if lead else None,
-        "display_id": lead_display_id(org_slug, lead.id if lead else None),
+        "display_id": lead_display_id(user.organization, lead),
+        "client_display_id": client_display_id(user.organization, lead),
         "name": (lead.name if lead else None) or contact_key.replace("_", " ").title(),
         "phone": lead.phone if lead else None,
         "reason": lead.reason if lead else None,

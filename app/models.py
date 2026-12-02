@@ -71,6 +71,16 @@ class Organization(Base):
     # (91), the implicit default before this existed.
     default_country_code = Column(String(4), nullable=True)
 
+    # Lead / client display-ID format (app/utils/lead_ids.py). NULL = derived
+    # from the org name (VELVO-00001, VELVO-C-00001, 5 digits).
+    lead_id_prefix = Column(String(20), nullable=True)
+    client_id_prefix = Column(String(20), nullable=True)
+    id_digits = Column(Integer, nullable=True)
+    # Next sequence numbers. Claimed with UPDATE ... RETURNING, so two leads
+    # created at the same moment can never get the same number.
+    next_lead_number = Column(Integer, nullable=False, default=1, server_default="1")
+    next_client_number = Column(Integer, nullable=False, default=1, server_default="1")
+
     # Founder-configurable alert thresholds (settings page → Alert Configuration).
     # JSON blob of {wastage_days, zombie_days, performance_gap, quality_floor};
     # nullable so existing orgs fall back to the engine's built-in defaults until
@@ -378,6 +388,12 @@ class Lead(Base):
     # NULL = not a client. Set automatically on the first move into Closed Won,
     # or by hand from either app.
     client_since = Column(DateTime(timezone=True), nullable=True, index=True)
+    # Per-org sequence numbers behind the display IDs (VELVO-00001 /
+    # VELVO-C-00001). Allocated once by the hooks at the bottom of this file
+    # and never reused; the client number is given the first time a lead
+    # becomes a client and kept even if that is later undone.
+    lead_number = Column(Integer, nullable=True)
+    client_number = Column(Integer, nullable=True)
 
     # When this lead was last ASSIGNED to its current owner. Deliberately not
     # `updated_at`: that moves on every edit, enrichment, stage change and
@@ -1289,3 +1305,32 @@ def _stamp_assigned_at(target, value, oldvalue, initiator):
 
 
 _sa_event.listen(Lead.assigned_to, "set", _stamp_assigned_at, active_history=True)
+
+
+# ---------------------------------------------------------------------------
+# Lead / client number allocation
+# ---------------------------------------------------------------------------
+
+from sqlalchemy import update as _sa_update  # noqa: E402
+
+
+def _claim_number(connection, org_id: str, column_name: str):
+    table = Organization.__table__
+    col = table.c[column_name]
+    claimed = connection.execute(
+        _sa_update(table).where(table.c.id == org_id).values({column_name: col + 1}).returning(col)
+    ).scalar()
+    return None if claimed is None else claimed - 1
+
+
+def _allocate_numbers(mapper, connection, target):
+    if not target.org_id:
+        return
+    if target.lead_number is None:
+        target.lead_number = _claim_number(connection, target.org_id, "next_lead_number")
+    if target.client_since is not None and target.client_number is None:
+        target.client_number = _claim_number(connection, target.org_id, "next_client_number")
+
+
+_sa_event.listen(Lead, "before_insert", _allocate_numbers)
+_sa_event.listen(Lead, "before_update", _allocate_numbers)
