@@ -7,7 +7,7 @@ in its threadpool, the tenant ContextVar set by the async auth dependency is
 copied into that thread, and the synchronous SQLAlchemy work no longer blocks
 the event loop (audit finding 1).
 
-Registration ORDER is load-bearing: `/count` and `/upload` must be matched
+Registration ORDER is load-bearing: `/count`, `/list` and `/upload` must be matched
 before `/{call_id}`. tests/test_w2_calls_routes.py pins the exact list.
 
 The cross-call intelligence routes live in app/api/intelligence.py; the
@@ -24,6 +24,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     status,
@@ -32,11 +33,13 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user as _get_current_user
+from app.api.auth import require_permission
 from app.database import get_db
 from app.ratelimit import limiter
 from app.schemas import AudioCallResponse, AudioCallUpdate, LeadAnalysisUpdate
-from app.services import analysis, memory
+from app.services import analysis, memory, telecallers
 from app.services import calls as calls_service
+from app.services.dashboard_common import date_range
 
 router = APIRouter(prefix="/api/calls", tags=["calls"])
 
@@ -48,6 +51,22 @@ def get_calls_count(
 ):
     """Total calls visible to the caller (org-wide; own calls under strict scoping)."""
     return {"total": calls_service.count_calls(db, current_user)}
+
+
+@router.get("/list", status_code=status.HTTP_200_OK)
+def list_org_calls(
+    telecaller_id: Optional[List[str]] = Query(None),
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    current_user=Depends(require_permission("dashboard:read")),
+    db: Session = Depends(get_db),
+):
+    """The founder's All Calls table (R9). Registered before /{call_id}."""
+    s, e = date_range(start, end)
+    return telecallers.org_calls(db, current_user.org_id, telecaller_ids=telecaller_id, start=s, end=e,
+                                 skip=skip, limit=limit)
 
 
 @router.get("/{call_id}", response_model=AudioCallResponse)

@@ -128,7 +128,7 @@ from typing import Iterable, Set, Tuple                             # noqa: E402
 
 from sqlalchemy import func, or_                                    # noqa: E402
 
-from app.models import CallLog, Lead, Notification, User            # noqa: E402
+from app.models import LeadAssignmentChange, CallLog, Lead, Notification, User            # noqa: E402
 from app.models import AudioCall                                    # noqa: E402
 from app.services.automation import (                               # noqa: E402
     matching_rule_id,
@@ -138,6 +138,7 @@ from app.services.automation import (                               # noqa: E402
     eligible_telecaller_ids,
 )
 from app.services.dashboard_common import TERMINAL_STAGES, alert_config, aware  # noqa: E402
+from app.services.dnd import is_dnd                                 # noqa: E402
 from app.utils.memory_bubble import normalize_phone                 # noqa: E402
 from app.utils.notifications import add_notification                # noqa: E402
 from app.workers.locks import get_lock                              # noqa: E402
@@ -294,23 +295,36 @@ def _build_call_index(db, org_id: str, floor: datetime) -> _CallIndex:
     return index
 
 
+def _dismissed_at(db, org_id: str, notification_type: str) -> Dict[str, datetime]:
+    """{entity_id: when the latest escalation a PERSON closed was raised}. The
+    same breach must not come back five minutes after a founder dismissed it;
+    a new breach (the lead was reassigned since) still may."""
+    out: Dict[str, datetime] = {}
+    for entity_id, raised in db.query(Notification.entity_id, Notification.created_at).filter(
+        Notification.org_id == org_id, Notification.type == notification_type,
+        Notification.resolved_by.isnot(None), Notification.entity_id.isnot(None),
+    ):
+        raised = aware(raised)
+        if entity_id not in out or raised > out[entity_id]:
+            out[entity_id] = raised
+    return out
+
+
 def _open_escalation_ids(db, org_id: str, notification_type: str) -> Set[str]:
     """Entity ids that already have an UNRESOLVED escalation of this type.
 
     This is the whole of suppression, and it is a hard requirement rather than
     a nicety: without it every sweep re-raises every standing breach, so one
     uncalled lead becomes a push every five minutes until someone calls it.
-    Read state is the "closed" flag — `Notification` has no status column, and
-    adding one is a migration this phase does not own, so a resolved
-    escalation is one the sweep has stamped `read_at` on (see
-    `_resolve_escalations`).
+    `resolved_at` is the closed flag. It used to be `read_at`, which meant
+    "mark all read" closed every breach and the next sweep raised them again.
     """
     return {
         row.entity_id
         for row in db.query(Notification.entity_id).filter(
             Notification.org_id == org_id,
             Notification.type == notification_type,
-            Notification.read_at.is_(None),
+            Notification.resolved_at.is_(None),
             Notification.entity_id.isnot(None),
         )
     }
@@ -369,6 +383,46 @@ def _non_terminal(query):
 # R4 — re-churn
 # ---------------------------------------------------------------------------
 
+def _assign_pooled(db, org_id: str, pooled: List[Lead], *, now: datetime, notify: bool) -> int:
+    """Give each unowned lead to whoever is eligible now. Does not commit."""
+    assigned = 0
+    for lead in pooled:
+        candidate = pick_assignee(db, org_id, None, source=lead.source, deal_value=lead.deal_value, now=now)
+        if candidate is None:
+            continue  # still nobody eligible — retried next sweep, never dropped
+        change = record_assignment(
+            db, lead, candidate, reason="pool_retry", now=now,
+            rule_id=matching_rule_id(db, org_id, source=lead.source, deal_value=lead.deal_value),
+        )
+        if change is None:
+            continue
+        assigned += 1
+        if notify:
+            _push(db, candidate, "New lead assigned to you",
+                  f"{lead.name or 'A lead'} needs a first call.",
+                  {"type": "lead_assigned", "lead_id": lead.id})
+    return assigned
+
+
+def _retry_rule_pool(db, org_id: str, *, now: datetime, notify: bool) -> int:
+    """For orgs with re-churn OFF: retry only leads an assignment rule parked
+    (outside working hours, or nobody checked in). Leads that were unassigned
+    for any other reason are left alone, because nobody asked for them to be
+    handed out."""
+    parked = db.query(LeadAssignmentChange.lead_id).filter(
+        LeadAssignmentChange.org_id == org_id, LeadAssignmentChange.reason == "rule",
+        LeadAssignmentChange.to_user_id.is_(None),
+    )
+    pooled = (
+        _non_terminal(db.query(Lead).filter(
+            Lead.org_id == org_id, Lead.assigned_to.is_(None), Lead.id.in_(parked)))
+        .order_by(Lead.created_at.asc()).limit(POOL_BATCH).all()
+    )
+    assigned = _assign_pooled(db, org_id, pooled, now=now, notify=notify) if pooled else 0
+    db.commit()
+    return assigned
+
+
 def _rechurn_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify: bool) -> Dict[str, Any]:
     sla_minutes = cfg["first_call_sla_minutes"]
     max_cycles = cfg["rechurn_max_cycles"]
@@ -381,6 +435,8 @@ def _rechurn_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify:
                 Lead.assigned_to.isnot(None),
                 Lead.assigned_at.isnot(None),
                 Lead.assigned_at < cutoff,
+                # Nobody may call them, so a new owner could not either.
+                Lead.dnd.is_(False),
             )
         )
         .order_by(Lead.assigned_at.asc())
@@ -388,7 +444,9 @@ def _rechurn_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify:
         .all()
     )
     pooled: List[Lead] = (
-        _non_terminal(db.query(Lead).filter(Lead.org_id == org_id, Lead.assigned_to.is_(None)))
+        _non_terminal(
+            db.query(Lead).filter(Lead.org_id == org_id, Lead.assigned_to.is_(None), Lead.dnd.is_(False))
+        )
         .order_by(Lead.created_at.asc())
         .limit(POOL_BATCH)
         .all()
@@ -403,6 +461,7 @@ def _rechurn_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify:
     floor = max(floor, now - timedelta(days=CALL_INDEX_MAX_DAYS))
     index = _build_call_index(db, org_id, floor)
     capped_already = _open_escalation_ids(db, org_id, RECHURN_CAPPED_TYPE)
+    capped_dismissed = _dismissed_at(db, org_id, RECHURN_CAPPED_TYPE)
 
     for lead in stale:
         owner = lead.assigned_to
@@ -417,7 +476,9 @@ def _rechurn_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify:
             # floor forever, one push per lap; past K laps it stops being a
             # routing problem and becomes the founder's decision.
             result["capped"] += 1
-            if lead.id in capped_already:
+            if lead.id in capped_already or (
+                lead.id in capped_dismissed and capped_dismissed[lead.id] >= aware(lead.assigned_at)
+            ):
                 continue
             if notify:
                 add_notification(
@@ -484,21 +545,7 @@ def _rechurn_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify:
                   f"{lead.name or 'A lead'} needs a first call.",
                   {"type": "lead_assigned", "lead_id": lead.id})
 
-    for lead in pooled:
-        candidate = pick_assignee(db, org_id, None, source=lead.source, deal_value=lead.deal_value, now=now)
-        if candidate is None:
-            continue  # still nobody eligible — retried next sweep, never dropped
-        change = record_assignment(
-            db, lead, candidate, reason="pool_retry", now=now,
-            rule_id=matching_rule_id(db, org_id, source=lead.source, deal_value=lead.deal_value),
-        )
-        if change is None:
-            continue
-        result["reassigned_from_pool"] += 1
-        if notify:
-            _push(db, candidate, "New lead assigned to you",
-                  f"{lead.name or 'A lead'} needs a first call.",
-                  {"type": "lead_assigned", "lead_id": lead.id})
+    result["reassigned_from_pool"] = _assign_pooled(db, org_id, pooled, now=now, notify=notify)
 
     db.commit()
     return result
@@ -532,14 +579,14 @@ def run_rechurn_sweep(
 
     summary: Dict[str, Any] = {
         "swept_at": now.isoformat(), "orgs": len(ids),
-        "gated": [], "disabled": [], "locked": [], "results": {},
+        "gated": [], "disabled": [], "locked": [], "results": {}, "pool_assigned": 0,
     }
     for org_id in ids:
         cfg = alert_config(db, org_id)
-        if not cfg["rechurn_enabled"]:
+        rechurn_on = bool(cfg["rechurn_enabled"])
+        if not rechurn_on:
             summary["gated"].append(org_id)
-            continue
-        if cfg["first_call_sla_minutes"] <= 0:
+        elif cfg["first_call_sla_minutes"] <= 0:
             summary["disabled"].append(org_id)
             continue
         key = f"rechurn:{org_id}"
@@ -549,6 +596,9 @@ def run_rechurn_sweep(
             continue
         try:
             with tenant(org_id):
+                if not rechurn_on:
+                    summary["pool_assigned"] += _retry_rule_pool(db, org_id, now=now, notify=notify)
+                    continue
                 summary["results"][org_id] = _rechurn_org(db, org_id, cfg, now=now, notify=notify)
         except Exception:
             logger.exception("re-churn sweep failed for org %s", org_id)
@@ -565,11 +615,15 @@ def run_rechurn_sweep(
 # R5 — escalations
 # ---------------------------------------------------------------------------
 
+def _close(row: Notification, now: datetime) -> None:
+    row.resolved_at = now
+    row.read_at = row.read_at or now
+
+
 def _resolve_escalations(db, org_id: str, index: _CallIndex, now: datetime) -> int:
     """Close the escalations whose breach has since been fixed.
 
-    "Closed" is `read_at` stamped by the system — see `_open_escalation_ids`
-    for why that is the flag. Closing matters beyond tidiness: suppression
+    Closing stamps `resolved_at`, and marks it read. Closing matters beyond tidiness: suppression
     keys off open escalations, so a breach that is never closed can never
     raise again the next time the same lead goes cold.
     """
@@ -579,7 +633,7 @@ def _resolve_escalations(db, org_id: str, index: _CallIndex, now: datetime) -> i
         .filter(
             Notification.org_id == org_id,
             Notification.type.in_((SPEED_TO_LEAD_TYPE, MISSED_CALL_TYPE)),
-            Notification.read_at.is_(None),
+            Notification.resolved_at.is_(None),
             Notification.entity_id.isnot(None),
         )
         .all()
@@ -591,21 +645,23 @@ def _resolve_escalations(db, org_id: str, index: _CallIndex, now: datetime) -> i
                 # The lead was archived or deleted out from under the alert.
                 # Leaving it open would suppress every future escalation for
                 # an id that no longer resolves to anything.
-                row.read_at = now
+                _close(row, now)
                 closed += 1
                 continue
             clock = aware(lead.assigned_at) or aware(lead.created_at)
-            if index.called_since(lead_id=lead.id, phone_key=_lead_key(lead), since=clock):
-                row.read_at = now
+            if lead.dnd or index.called_since(lead_id=lead.id, phone_key=_lead_key(lead), since=clock):
+                _close(row, now)
                 closed += 1
         else:
             call = db.query(CallLog).filter(CallLog.id == row.entity_id, CallLog.org_id == org_id).first()
             if call is None:
-                row.read_at = now
+                _close(row, now)
                 closed += 1
                 continue
-            if index.returned_since(normalize_phone(call.phone), aware(call.called_at)):
-                row.read_at = now
+            if is_dnd(db, org_id, call.phone) or index.returned_since(
+                normalize_phone(call.phone), aware(call.called_at)
+            ):
+                _close(row, now)
                 closed += 1
     return closed
 
@@ -619,7 +675,7 @@ def _escalate_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify
         .filter(
             Notification.org_id == org_id,
             Notification.type.in_((SPEED_TO_LEAD_TYPE, MISSED_CALL_TYPE)),
-            Notification.read_at.is_(None),
+            Notification.resolved_at.is_(None),
         )
         .scalar()
     )
@@ -641,17 +697,26 @@ def _escalate_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify
         window_floor = now - timedelta(hours=SPEED_TO_LEAD_LOOKBACK_HOURS)
         clock = func.coalesce(Lead.assigned_at, Lead.created_at)
         candidates = (
-            _non_terminal(db.query(Lead).filter(Lead.org_id == org_id, clock < cutoff, clock >= window_floor))
+            _non_terminal(
+                db.query(Lead).filter(
+                    Lead.org_id == org_id,
+                    # Nobody may call them, so there is nothing to chase.
+                    Lead.dnd.is_(False),
+                    clock < cutoff,
+                    clock >= window_floor,
+                )
+            )
             .order_by(clock.asc())
             .limit(ESCALATION_BATCH)
             .all()
         )
         already = _open_escalation_ids(db, org_id, SPEED_TO_LEAD_TYPE)
+        dismissed = _dismissed_at(db, org_id, SPEED_TO_LEAD_TYPE)
         for lead in candidates:
             started = aware(lead.assigned_at) or aware(lead.created_at)
             if index.called_since(lead_id=lead.id, phone_key=_lead_key(lead), since=started):
                 continue
-            if lead.id in already:
+            if lead.id in already or (lead.id in dismissed and dismissed[lead.id] >= started):
                 result["suppressed"] += 1
                 continue
             if budget <= 0:
@@ -693,10 +758,14 @@ def _escalate_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify
             .limit(ESCALATION_BATCH)
             .all()
         )
-        already = _open_escalation_ids(db, org_id, MISSED_CALL_TYPE)
+        already = _open_escalation_ids(db, org_id, MISSED_CALL_TYPE) | set(
+            _dismissed_at(db, org_id, MISSED_CALL_TYPE)
+        )
         for call in missed:
             phone_key = normalize_phone(call.phone)
             if index.returned_since(phone_key, aware(call.called_at)):
+                continue
+            if is_dnd(db, org_id, call.phone):
                 continue
             if call.id in already:
                 result["suppressed"] += 1
@@ -960,5 +1029,46 @@ def send_conversion_uploads(self) -> Dict[str, Any]:
     db = app_database.SessionLocal()
     try:
         return run_conversion_uploads(db)
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# R15 — morning digest
+# ---------------------------------------------------------------------------
+
+def run_daily_digest(db, now: Optional[datetime] = None, push=None) -> Dict[str, Any]:
+    """Send each org its digest. Once per org per day by the row it writes, and
+    locked so two overlapping runs cannot both write it."""
+    from app.services import digest
+
+    with no_tenant():
+        ids = list(ai_metrics.iter_org_ids(db))
+    sent = 0
+    for org_id in ids:
+        if not alert_config(db, org_id)["digest_enabled"]:
+            continue
+        lock, key = get_lock(), f"digest:{org_id}"
+        if not lock.acquire(key, SWEEP_LOCK_TTL_SECONDS):
+            continue
+        try:
+            with tenant(org_id):
+                sent += bool(digest.send(db, org_id, now=now, push=push))
+        except Exception:
+            logger.exception("digest failed for org %s", org_id)
+            db.rollback()
+        finally:
+            lock.release(key)
+    return {"orgs": len(ids), "sent": sent}
+
+
+@celery_app.task(bind=True, name="leadpilot.daily_digest", max_retries=2)
+def daily_digest(self) -> Dict[str, Any]:
+    """Beat entry point for R15 (scheduled in app.workers.beat)."""
+    import app.database as app_database
+
+    db = app_database.SessionLocal()
+    try:
+        return run_daily_digest(db)
     finally:
         db.close()

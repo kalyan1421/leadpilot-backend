@@ -432,9 +432,8 @@ def pick_assignee(
     """Who gets this lead — or None, meaning it enters the pool.
 
     The one entry point. Pure: it reads and returns an id, writes nothing,
-    commits nothing, and is safe to call speculatively. Wiring it into lead
-    creation is someone else's line of code; being correct is this function's
-    only job.
+    commits nothing, and is safe to call speculatively. Called by
+    `leads_intel.create_lead_row()` and by the sweeps.
 
     Order of decision, and why:
 
@@ -535,6 +534,16 @@ def record_assignment(
     )
     db.add(change)
     return change
+
+
+def log_rule_decision(db: Session, lead: Lead, rule_id: str) -> None:
+    """Audit row for a rule applied while CREATING a lead. `to_user_id` is None
+    when the rule matched but nobody was eligible: that row is how the pool
+    sweep knows this lead is waiting on a rule and must be retried."""
+    db.add(LeadAssignmentChange(
+        id=str(uuid.uuid4()), org_id=lead.org_id, lead_id=lead.id,
+        from_user_id=None, to_user_id=lead.assigned_to, reason="rule", rule_id=rule_id,
+    ))
 
 
 def rechurn_count(db: Session, lead_id: str) -> int:

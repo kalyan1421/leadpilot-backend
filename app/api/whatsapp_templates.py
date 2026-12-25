@@ -44,6 +44,7 @@ from app.schemas_whatsapp import (
     WhatsappTemplateResponse,
     WhatsappTemplateUpdate,
 )
+from app.services.dnd import refuse_if_dnd
 from app.services.touchpoints import (
     KIND_WHATSAPP_SHARED,
     record_touchpoint,
@@ -362,6 +363,7 @@ def preview_share(
     """
     template = _template_or_404(db, current_user.org_id, template_id)
     lead = _lead_or_404(db, current_user, lead_id)
+    refuse_if_dnd(db, lead)
     message, unresolved, link = _build_message(template, lead, current_user)
     return WhatsappSharePreview(
         template_id=template.id,
@@ -389,6 +391,7 @@ def share_template(
     """
     template = _template_or_404(db, current_user.org_id, template_id)
     lead = _lead_or_404(db, current_user, lead_id=payload.lead_id)
+    refuse_if_dnd(db, lead)
     message, unresolved, link = _build_message(
         template, lead, current_user, override=payload.message_override
     )

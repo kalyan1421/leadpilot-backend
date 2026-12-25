@@ -294,6 +294,24 @@ def get_or_build_precall_brief(
     return {**cached_precall_brief(bubble), "status": "generating"}
 
 
+def recent_activity_text(db: Session, org_id: Optional[str], lead_row) -> Optional[str]:
+    """What happened with this lead between calls, for the brief: "Opened Hair
+    brochure (24 Dec)". Shares are worded as shares, never as deliveries."""
+    if not lead_row or not org_id:
+        return None
+    from app.services.touchpoints import KIND_FILE_OPENED, KIND_FILE_SHARED, touchpoints_for_lead
+
+    lines = []
+    for row in touchpoints_for_lead(db, org_id=org_id, lead_id=lead_row.id, limit=6):
+        summary = (row.summary or "").strip()
+        if not summary:
+            continue
+        if row.kind not in (KIND_FILE_OPENED, KIND_FILE_SHARED):
+            summary = f"WhatsApp message prepared: {summary}" if row.kind == "whatsapp_shared" else f"Note: {summary}"
+        lines.append(f"{summary} ({row.occurred_at.strftime('%d %b')})")
+    return "; ".join(lines) or None
+
+
 def build_precall_brief(
     db: Session, org_id: Optional[str], contact_key: str, bubble: Optional[MemoryBubble], lead_row,
     display_name: str, intent_bucket: Optional[str],
@@ -308,6 +326,7 @@ def build_precall_brief(
         org_context=org_context(db, org_id),
         memory=serialize_bubble(bubble) if bubble else None,
         follow_up_note=pending_follow_up_note(db, org_id, lead_row),
+        recent_activity=recent_activity_text(db, org_id, lead_row),
         org_id=org_id,
     )
     if not brief:

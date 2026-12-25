@@ -128,6 +128,7 @@ class AlertConfig(BaseModel):
     speed_to_lead_minutes: Optional[int] = Field(None, ge=0, le=1440)   # 0 = off
     missed_call_minutes: Optional[int] = Field(None, ge=0, le=1440)     # 0 = off
     escalation_hourly_max: Optional[int] = Field(None, ge=1, le=200)
+    digest_enabled: Optional[int] = Field(None, ge=0, le=1)
 
 
 class OrgProfileRequest(BaseModel):

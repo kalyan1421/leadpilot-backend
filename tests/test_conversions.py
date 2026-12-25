@@ -171,7 +171,7 @@ def test_dnd_and_no_basis_are_skipped_with_a_reason(db_session):
     assert _uploads(db_session, no_basis.id)[0].skip_reason == "no_basis"
 
 
-def test_google_payload_uses_gclid_and_ist_time(db_session):
+def test_google_payload_uses_gclid_through_data_manager(db_session):
     org = _org(db_session)
     _connect(db_session, org.id, "google")
     lead = _won(db_session, org.id, source="Google Ads", clicks={"gclid": "Cj0K"})
@@ -180,10 +180,14 @@ def test_google_payload_uses_gclid_and_ist_time(db_session):
     conversions.enqueue_new(db_session, org.id, now=NOW)
     conversions.process_due(db_session, org.id, now=NOW, post=post)
 
-    upload = [c for c in post.calls if "uploadClickConversions" in c[0]][0]
-    conv = upload[1]["json"]["conversions"][0]
-    assert upload[0].endswith("customers/1112223333:uploadClickConversions")
-    assert conv["gclid"] == "Cj0K" and conv["conversionDateTime"].endswith("+05:30")
+    url, kw = [c for c in post.calls if "events:ingest" in c[0]][0]
+    assert url == "https://datamanager.googleapis.com/v1/events:ingest"
+    assert "developer-token" not in kw["headers"]
+    dest, event = kw["json"]["destinations"][0], kw["json"]["events"][0]
+    assert dest["operatingAccount"] == {"accountType": "GOOGLE_ADS", "accountId": "1112223333"}
+    assert dest["productDestinationId"] == "9"
+    assert event["adIdentifiers"] == {"gclid": "Cj0K"} and event["conversionValue"] == 40000
+    assert datetime.fromisoformat(event["eventTimestamp"]).tzinfo is not None
     assert _uploads(db_session, lead.id)[0].status == "sent"
 
 
@@ -209,3 +213,11 @@ def test_saving_a_token_without_a_server_key_is_refused(client, monkeypatch):
     h = _founder(client)
     res = client.put("/api/ad-connections/meta", headers=h, json={"secret": {"access_token": "x"}})
     assert res.status_code == 503
+
+
+def test_google_hashes_the_phone_with_its_plus_sign(db_session):
+    org = _org(db_session)
+    lead = _won(db_session, org.id, source="Google Ads")
+    hashed = conversions.google_hashed_contact(lead)
+    assert hashed["phone"] == conversions.sha256("+919876543210")
+    assert conversions.hashed_contact(lead)["phone"] == conversions.sha256("919876543210")

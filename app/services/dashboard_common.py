@@ -94,6 +94,9 @@ ALERT_DEFAULTS: Dict[str, int] = {
     # stops raising and says so in its summary rather than quietly flooding a
     # phone.
     "escalation_hourly_max": 20,
+
+    # Morning digest at 9 AM IST, in-app and by push. 0 = off.
+    "digest_enabled": 1,
 }
 
 # Default bound on the call-derived aggregates that still have to read a JSON

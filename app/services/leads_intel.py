@@ -401,13 +401,6 @@ def pick_telecaller_for_assignment(db: Session, org_id: str) -> Optional[str]:
     return min(telecallers, key=lambda t: (load_counts.get(t.id, 0), t.id)).id
 
 
-def default_assignee(db: Session, org_id: str, actor) -> Optional[str]:
-    """A telecaller keeps their own lead; anyone else gets round-robin."""
-    if getattr(actor, "role", None) == "telecaller":
-        return actor.id
-    return pick_telecaller_for_assignment(db, org_id)
-
-
 class LeadOrigin(str, Enum):
     """Who produced this lead: a person typing it, or a machine delivering it.
 
@@ -691,7 +684,8 @@ def create_lead_row(
     bypass all five silently.
 
     `assigned_to` must already be validated by the caller; None falls back to
-    self-assignment (telecaller actor) or round-robin. `commit=False` lets the
+    self-assignment (telecaller actor), then the org's assignment rules, then
+    round-robin. `commit=False` lets the
     importer flush many rows in one transaction.
 
     `origin` decides what a duplicate number means — see `LeadOrigin`. The
@@ -748,8 +742,14 @@ def create_lead_row(
             enquiry_count=enquiry_count_for(db, existing.id),
         )
 
+    rule_id = None
     if assigned_to is None:
-        assigned_to = default_assignee(db, org_id, actor)
+        # Imported here: automation imports this module.
+        from app.services import automation
+
+        assigned_to = automation.pick_assignee(db, org_id, actor, source=source)
+        if getattr(actor, "role", None) != "telecaller":
+            rule_id = automation.matching_rule_id(db, org_id, source=source)
     notify = assigned_to if assigned_to and assigned_to != actor.id else None
     # The org's suppression list, applied at creation rather than at call time:
     # a number that asked not to be called must arrive already marked, however
@@ -761,6 +761,8 @@ def create_lead_row(
                             source=source, assigned_to=assigned_to, commit=False)
         if suppressed:
             lead.dnd = True
+        if rule_id:
+            automation.log_rule_decision(db, lead, rule_id)
         enquiry = _enquiry_for(lead, bump=False) if captured else None
         db.commit() if commit else db.flush()
         return LeadCreateResult(LeadCreateStatus.RESTORED, lead=lead,
@@ -775,6 +777,8 @@ def create_lead_row(
     )
     db.add(lead)
     enquiry = _enquiry_for(lead, bump=False) if captured else None
+    if rule_id:
+        automation.log_rule_decision(db, lead, rule_id)
     try:
         db.commit() if commit else db.flush()
     except IntegrityError as exc:
@@ -913,6 +917,8 @@ def inbox(db: Session, current_user, bucket: Optional[str] = None) -> Dict[str, 
         )
         card["is_client"] = lead.client_since is not None
         card["client_since"] = lead.client_since.isoformat() if lead.client_since else None
+        card["lead_id"] = lead.id
+        card["dnd"] = bool(lead.dnd)
         by_key[lead.contact_key] = card
     for key, analyses in grouped.items():
         if key not in by_key:
@@ -955,6 +961,7 @@ def lead_detail_for_telecaller(contact_key: str, db: Session, current_user) -> D
     # Memory depends on history (this module); lead detail composes both, so
     # the import is local to keep the package's dependency order one-way.
     from app.services import memory
+    from app.services.touchpoints import timeline_payload, touchpoints_for_lead
 
     org_id = current_user.org_id
     scoped = scoping_active(current_user)
@@ -1003,6 +1010,12 @@ def lead_detail_for_telecaller(contact_key: str, db: Session, current_user) -> D
         # phone does not is worse than no flag at all.
         "dnd": bool(lead_row and lead_row.dnd),
         "enquiries": enquiry_history(db, lead_row.id) if lead_row else [],
+        # The row id, for endpoints that log against the lead (shares, visits).
+        "lead_id": lead_row.id if lead_row else None,
+        # Not named "touchpoints": that key marks the founder-web shape.
+        "activity": timeline_payload(
+            touchpoints_for_lead(db, org_id=org_id, lead_id=lead_row.id, limit=20)
+        ) if lead_row else [],
     }
 
 

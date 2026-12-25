@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
@@ -56,14 +57,22 @@ def create_follow_up(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    # The telecaller app knows a lead only by its contact_key, the web by its
+    # row id. Accept either and always store the row id, which is what every
+    # count and join on follow_ups uses.
+    lead_id = None
     if payload.lead_id is not None:
-        lead_exists = (
+        found = (
             db.query(Lead.id)
-            .filter(Lead.id == payload.lead_id, Lead.org_id == current_user.org_id)
+            .filter(
+                or_(Lead.id == payload.lead_id, Lead.contact_key == payload.lead_id),
+                Lead.org_id == current_user.org_id,
+            )
             .first()
         )
-        if lead_exists is None:
+        if found is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Lead not found")
+        lead_id = found.id
 
     # Whose queue the task belongs to. Defaults to the caller, which is the only
     # thing the telecaller app ever wants; a founder booking work for the team
@@ -103,9 +112,19 @@ def create_follow_up(
         .filter(
             FollowUp.org_id == current_user.org_id,
             FollowUp.telecaller_id == owner_id,
-            FollowUp.lead_id == payload.lead_id,
+            FollowUp.lead_id == lead_id,
             FollowUp.due_at == payload.due_at,
-            FollowUp.created_at >= datetime.now(timezone.utc) - timedelta(seconds=30),
+            or_(
+                FollowUp.created_at >= datetime.now(timezone.utc) - timedelta(seconds=30),
+                # The app resends what it scheduled offline, possibly hours
+                # after a first attempt whose reply was lost. The same open
+                # task for the same lead at the same instant is that resend.
+                and_(
+                    FollowUp.lead_id.isnot(None),
+                    FollowUp.completed_at.is_(None),
+                    FollowUp.note == payload.note,
+                ),
+            ),
         )
         .first()
     )
@@ -116,12 +135,12 @@ def create_follow_up(
         id=str(uuid.uuid4()),
         org_id=current_user.org_id,
         telecaller_id=owner_id,
-        lead_id=payload.lead_id,
+        lead_id=lead_id,
         note=payload.note,
         due_at=payload.due_at,
     )
     db.add(record)
-    lead = db.query(Lead).filter(Lead.id == payload.lead_id).first() if payload.lead_id else None
+    lead = db.query(Lead).filter(Lead.id == lead_id).first() if lead_id else None
     add_notification(
         db,
         org_id=current_user.org_id,

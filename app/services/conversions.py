@@ -51,8 +51,9 @@ SOURCE_HINTS = {
 # The oldest conversion each platform will accept.
 MAX_AGE = {"meta": timedelta(days=7), "google": timedelta(days=90)}
 MAX_ATTEMPTS = 6
-META_GRAPH_VERSION = "v21.0"
-GOOGLE_ADS_VERSION = "v18"
+META_GRAPH_VERSION = "v26.0"
+# Google closed uploadClickConversions to new integrations on 15 June 2026.
+GOOGLE_INGEST_URL = "https://datamanager.googleapis.com/v1/events:ingest"
 
 PENDING, SENT, FAILED, SKIPPED = "pending", "sent", "failed", "skipped"
 
@@ -192,13 +193,22 @@ def _meta_error(res) -> str:
         return f"Meta returned HTTP {getattr(res, 'status_code', '?')}"
 
 
+def google_hashed_contact(lead: Lead) -> Dict[str, str]:
+    """Google hashes the phone WITH its plus sign; Meta hashes digits only."""
+    out = {k: v for k, v in hashed_contact(lead).items() if k != "phone"}
+    phone = normalise_phone_e164(lead.phone)
+    if phone:
+        out["phone"] = sha256(f"+{phone}")
+    return out
+
+
 @dataclass
 class GoogleAdapter:
-    """Google Ads offline click conversions / enhanced conversions for leads."""
+    """Offline conversions through Google's Data Manager API. The stored
+    refresh token must carry the `auth/datamanager` scope."""
 
     customer_id: str
     conversion_action_id: str
-    developer_token: str
     client_id: str
     client_secret: str
     refresh_token: str
@@ -206,25 +216,33 @@ class GoogleAdapter:
     post: HttpPost = _default_post
 
     def build(self, lead: Lead, click: Optional[Tuple[str, str]], hashed: Dict[str, str]) -> Dict[str, Any]:
-        cid = re.sub(r"\D", "", self.customer_id)
-        closed = (lead.closed_at or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=5, minutes=30)))
-        conv: Dict[str, Any] = {
-            "conversionAction": f"customers/{cid}/conversionActions/{self.conversion_action_id}",
-            "conversionDateTime": closed.strftime("%Y-%m-%d %H:%M:%S+05:30"),
+        account = lambda raw: {"accountType": "GOOGLE_ADS", "accountId": re.sub(r"\D", "", raw)}  # noqa: E731
+        destination: Dict[str, Any] = {
+            "operatingAccount": account(self.customer_id),
+            "productDestinationId": self.conversion_action_id,
+        }
+        if self.login_customer_id:
+            destination["loginAccount"] = account(self.login_customer_id)
+        closed = lead.closed_at or datetime.now(timezone.utc)
+        closed = closed if closed.tzinfo else closed.replace(tzinfo=timezone.utc)
+        event: Dict[str, Any] = {
+            "transactionId": f"lp-{lead.id}",
+            "eventTimestamp": closed.isoformat(timespec="seconds"),
+            "eventSource": "OTHER",
             "conversionValue": float(lead.deal_value or 0),
-            "currencyCode": "INR",
-            "orderId": f"lp-{lead.id}",
+            "currency": "INR",
         }
         if click:
-            conv[click[0]] = click[1]
+            event["adIdentifiers"] = {click[0]: click[1]}
         else:
+            hashed = google_hashed_contact(lead)
             ids = []
             if "phone" in hashed:
-                ids.append({"hashedPhoneNumber": hashed["phone"]})
+                ids.append({"phoneNumber": hashed["phone"]})
             if "email" in hashed:
-                ids.append({"hashedEmail": hashed["email"]})
-            conv["userIdentifiers"] = ids
-        return {"conversions": [conv], "partialFailure": True}
+                ids.append({"emailAddress": hashed["email"]})
+            event["userData"] = {"userIdentifiers": ids}
+        return {"destinations": [destination], "events": [event], "encoding": "HEX"}
 
     def _access_token(self) -> str:
         res = self.post("https://oauth2.googleapis.com/token", data={
@@ -236,17 +254,13 @@ class GoogleAdapter:
         return res.json()["access_token"]
 
     def send(self, body: Dict[str, Any]) -> None:
-        cid = re.sub(r"\D", "", self.customer_id)
-        headers = {"Authorization": f"Bearer {self._access_token()}", "developer-token": self.developer_token}
-        if self.login_customer_id:
-            headers["login-customer-id"] = re.sub(r"\D", "", self.login_customer_id)
-        url = f"https://googleads.googleapis.com/{GOOGLE_ADS_VERSION}/customers/{cid}:uploadClickConversions"
-        res = self.post(url, headers=headers, json=body)
+        res = self.post(GOOGLE_INGEST_URL, headers={"Authorization": f"Bearer {self._access_token()}"}, json=body)
         if getattr(res, "status_code", 500) >= 300:
-            raise UploadError(f"Google Ads returned HTTP {res.status_code}"[:400])
-        partial = (res.json() or {}).get("partialFailureError")
-        if partial:
-            raise UploadError(f"Google Ads: {partial.get('message', 'partial failure')}"[:400])
+            try:
+                reason = (res.json().get("error") or {}).get("message")
+            except Exception:
+                reason = None
+            raise UploadError(f"Google: {reason or f'returned HTTP {res.status_code}'}"[:400])
 
 
 def adapter_for(conn: AdPlatformConnection, post: Optional[HttpPost] = None):
@@ -257,7 +271,7 @@ def adapter_for(conn: AdPlatformConnection, post: Optional[HttpPost] = None):
         if not cfg.get("dataset_id") or not secret.get("access_token"):
             raise UploadError("Meta isn't fully connected: add the dataset (pixel) id and access token")
         return MetaAdapter(dataset_id=str(cfg["dataset_id"]), access_token=secret["access_token"], **kw)
-    needed = ("developer_token", "client_id", "client_secret", "refresh_token")
+    needed = ("client_id", "client_secret", "refresh_token")
     if not cfg.get("customer_id") or not cfg.get("conversion_action_id") or any(not secret.get(k) for k in needed):
         raise UploadError("Google Ads isn't fully connected: add the customer id, conversion action and API credentials")
     return GoogleAdapter(

@@ -68,6 +68,7 @@ RETRY_DELAYS = {
 }
 FIRST_NO_ANSWER_DELAY = timedelta(hours=2)
 REPEAT_NO_ANSWER_DELAY = timedelta(days=1)
+EARLY_CALL_GRACE = timedelta(minutes=15)
 
 #: Prefix on every note this module writes. It is the only marker that tells an
 #: automatically-scheduled retry apart from one a human typed, which is what
@@ -205,6 +206,28 @@ def _schedule_retry(
     return row, True
 
 
+def _complete_due_follow_ups(db: Session, call_log: CallLog) -> None:
+    """The call that was due has been made. Without this the old callback stays
+    open: top of the queue forever, and counted as missed on the dashboard."""
+    called_at = _aware(call_log.called_at)
+    if not call_log.lead_id or called_at is None:
+        return
+    for row in db.query(FollowUp).filter(
+        FollowUp.org_id == call_log.org_id, FollowUp.telecaller_id == call_log.telecaller_id,
+        FollowUp.lead_id == call_log.lead_id, FollowUp.completed_at.is_(None),
+    ):
+        # A few minutes early still counts as keeping the appointment.
+        if _aware(row.due_at) <= called_at + EARLY_CALL_GRACE:
+            row.completed_at = called_at
+
+
+def _is_do_not_call(db: Session, call_log: CallLog) -> bool:
+    if not call_log.lead_id:
+        return False
+    lead = db.query(Lead).filter(Lead.id == call_log.lead_id).first()
+    return bool(lead and lead.dnd)
+
+
 def _mark_wrong_number(db: Session, call_log: CallLog, actor: User) -> tuple[bool, bool]:
     """Apply the existing not-relevant path and flag the lead for a human.
 
@@ -334,6 +357,7 @@ def apply_disposition(
 
     call_log.disposition = disposition
     call_log.disposition_at = datetime.now(timezone.utc)
+    _complete_due_follow_ups(db, call_log)
     db.flush()
 
     if disposition == WRONG_NUMBER:
@@ -348,6 +372,10 @@ def apply_disposition(
         # Nothing to schedule. The recording, its analysis and the memory
         # bubble are the follow-up here, and a reminder on top of them would be
         # noise on every single answered call.
+        return DispositionOutcome(call_log=call_log)
+
+    if disposition != CALL_BACK and _is_do_not_call(db, call_log):
+        # Never schedule an automatic retry to someone who asked us to stop.
         return DispositionOutcome(call_log=call_log)
 
     now = datetime.now(timezone.utc)

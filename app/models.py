@@ -623,7 +623,13 @@ class Notification(Base):
     entity_id = Column(String(255), nullable=True)
     actor_name = Column(String(255), nullable=True)
     read_at = Column(DateTime(timezone=True), nullable=True)
+    # Escalations only: when the breach was closed, and by whom if a person
+    # closed it. Separate from read_at so "mark all read" closes nothing.
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    resolved_by = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+
+    __table_args__ = (Index("ix_notifications_org_type_resolved", "org_id", "type", "resolved_at"),)
 
     def __repr__(self):
         return f"<Notification(type='{self.type}', title='{self.title}')>"
