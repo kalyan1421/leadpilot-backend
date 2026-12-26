@@ -174,3 +174,22 @@ def test_a_shared_phone_only_gets_the_current_persons_pushes(client, db_session)
 
     db_session.expire_all()
     assert [db_session.get(User, u.id).fcm_token for u in (first, second)] == [None, "phone"]
+
+
+def test_a_failed_call_never_shows_the_providers_error():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.services.calls import processing_status
+
+    db = MagicMock()
+    first = db.query.return_value.filter.return_value.first
+    first.return_value = None
+    call = SimpleNamespace(call_id="c1", transcript={"error": "headers: {'x-request-id': 'abc'} 403"})
+    status = processing_status(db, call)
+    assert (status["failed"], status["error"]) == (True, "The recording could not be transcribed.")
+
+    first.return_value = SimpleNamespace(status="failed", error="Traceback: key sk_123")
+    call.transcript = {"turns": [{"text": "hi"}]}
+    status = processing_status(db, call)
+    assert (status["failed"], status["error"]) == (True, "The call could not be analysed.")
