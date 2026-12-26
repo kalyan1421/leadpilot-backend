@@ -55,6 +55,7 @@ from app.models import (
     ClientVisit,
     Lead,
     LeadAnalysis,
+    LeadAssignmentChange,
     LeadStageChange,
     User,
 )
@@ -882,6 +883,10 @@ def update_details(
             setattr(lead, field, body[field])
 
     if requested_assigned_to != previous_assigned_to:
+        db.add(LeadAssignmentChange(
+            id=str(uuid.uuid4()), org_id=lead.org_id, lead_id=lead.id, reason="manual",
+            from_user_id=previous_assigned_to, to_user_id=requested_assigned_to or None,
+        ))
         assigned_to = (
             db.query(User).filter(User.id == requested_assigned_to, User.org_id == actor.org_id).first()
             if requested_assigned_to
@@ -958,11 +963,12 @@ def delete_lead(db: Session, actor: User, lead_id: str, *, permanent: bool) -> D
     """Archive (default) sets `deleted_at`/`deleted_by`: the lead vanishes from
     every list and aggregate (enforced centrally) but the row and its history
     survive. Permanent physically deletes the row plus the records that are
-    meaningless without it (stage history, pending follow-ups); call-log rows
+    meaningless without it (stage and owner history, enquiries, activity, file
+    links, pending follow-ups); call-log rows
     are kept with `lead_id` cleared — they're records of work a telecaller
     actually did. Recordings, transcripts and analyses are NOT deleted in
     either mode: they're the org's record of calls that really happened."""
-    from app.models import CallLog, FollowUp
+    from app.models import ConversionUpload, FileShare, FollowUp, LeadEnquiry, LeadTouchpoint
 
     lead = _load_lead_including_archived(db, lead_id, actor.org_id)
     lead_name = lead.name or lead.contact_key
@@ -1001,6 +1007,14 @@ def delete_lead(db: Session, actor: User, lead_id: str, *, permanent: bool) -> D
             "message": f"{lead_name} was archived. Its call history is unchanged and it can be restored.",
         }
 
+    # Visits and packages hold what the client paid. Refuse rather than erase
+    # the money along with the lead.
+    if any(db.query(m.id).filter(m.lead_id == lead.id).first() for m in (ClientVisit, ClientPackage)):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=f"{lead_name} has visits or payments recorded, so it can't be permanently deleted. Archive it instead.",
+        )
+
     # Permanent. Logged BEFORE the delete — afterwards there is no row left to
     # identify what was destroyed, and this is the only remaining trace of it.
     logger.warning(
@@ -1011,6 +1025,8 @@ def delete_lead(db: Session, actor: User, lead_id: str, *, permanent: bool) -> D
         synchronize_session=False
     )
     follow_ups = db.query(FollowUp).filter(FollowUp.lead_id == lead.id).delete(synchronize_session=False)
+    for model in (LeadAssignmentChange, LeadTouchpoint, LeadEnquiry, FileShare, ConversionUpload):
+        db.query(model).filter(model.lead_id == lead.id).delete(synchronize_session=False)
     call_logs = (
         db.query(CallLog)
         .filter(CallLog.lead_id == lead.id)

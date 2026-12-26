@@ -163,6 +163,16 @@ def _existing_auto_follow_up(db: Session, call_log: CallLog) -> Optional[FollowU
     )
 
 
+def _withdraw_retry(db: Session, call_log: CallLog) -> None:
+    """The outcome is being corrected, so the retry its first answer scheduled
+    goes too. One left by an earlier call is not this call's to remove."""
+    row = _existing_auto_follow_up(db, call_log)
+    recorded = _aware(call_log.disposition_at)
+    if row is not None and _aware(row.created_at) >= recorded - timedelta(minutes=1):
+        db.delete(row)
+        db.flush()
+
+
 def _schedule_retry(
     db: Session, call_log: CallLog, *, due_at: datetime, note: str
 ) -> tuple[FollowUp, bool]:
@@ -355,6 +365,8 @@ def apply_disposition(
             call_log=call_log, follow_up=existing, already_recorded=True
         )
 
+    if call_log.disposition_at is not None:
+        _withdraw_retry(db, call_log)
     call_log.disposition = disposition
     call_log.disposition_at = datetime.now(timezone.utc)
     complete_due_follow_ups(db, call_log)
@@ -378,7 +390,10 @@ def apply_disposition(
         # Never schedule an automatic retry to someone who asked us to stop.
         return DispositionOutcome(call_log=call_log)
 
-    now = datetime.now(timezone.utc)
+    # Counted from the call, not from when a phone with no signal got to report
+    # it; never in the past, which would arrive already overdue.
+    received = datetime.now(timezone.utc)
+    now = min(_aware(call_log.called_at) or received, received)
     if disposition == NO_ANSWER:
         repeat = _no_answer_streak(db, call_log) > 1
         due_at = now + (REPEAT_NO_ANSWER_DELAY if repeat else FIRST_NO_ANSWER_DELAY)
@@ -389,6 +404,8 @@ def apply_disposition(
     else:
         due_at = now + RETRY_DELAYS[disposition]
         auto_note = _NOTES[disposition]
+    if disposition != CALL_BACK:
+        due_at = max(due_at, received)
 
     if note:
         auto_note = f"{auto_note} — {note.strip()}"

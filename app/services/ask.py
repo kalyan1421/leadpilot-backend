@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.models import CallLog, ClientVisit, FollowUp, Lead, MemoryBubble, User
 from app.services.dashboard_common import TERMINAL_STAGES
-from app.services.digest import IST, rupees
+from app.services.digest import IST, called_lead_ids, rupees
 
 SUGGESTIONS = [
     "How many calls did each telecaller make this week?",
@@ -83,7 +83,7 @@ def _calls(db: Session, org_id: str, p: Period, now: datetime) -> Dict[str, Any]
 
 
 def _uncalled(db: Session, org_id: str, p: Period, now: datetime) -> Dict[str, Any]:
-    called = db.query(CallLog.lead_id).filter(CallLog.org_id == org_id, CallLog.lead_id.isnot(None))
+    called = called_lead_ids(db, org_id)
     q = _open(db.query(Lead.name, Lead.source, User.name, Lead.created_at).outerjoin(User, User.id == Lead.assigned_to)
               .filter(Lead.org_id == org_id, Lead.dnd.is_(False), Lead.pipeline_stage.in_(("New", "Assigned")),
                       ~Lead.id.in_(called)))
@@ -98,7 +98,7 @@ def _uncalled(db: Session, org_id: str, p: Period, now: datetime) -> Dict[str, A
 def _revenue(db: Session, org_id: str, p: Period, now: datetime) -> Dict[str, Any]:
     q = db.query(Lead.name, Lead.deal_value, User.name).outerjoin(User, User.id == Lead.assigned_to).filter(
         Lead.org_id == org_id, Lead.pipeline_stage == "Closed Won", Lead.closed_at >= p[0], Lead.closed_at < p[1])
-    rows = q.order_by(Lead.deal_value.desc()).all()
+    rows = q.order_by(func.coalesce(Lead.deal_value, 0).desc()).all()
     total = sum(r[1] or 0 for r in rows)
     return _result(f"You closed {rupees(total)} from {len(rows)} deal{'' if len(rows) == 1 else 's'} {p[2]}.",
                    ["Client", "Value", "Telecaller"], [[n, rupees(v or 0), t or "-"] for n, v, t in rows], "/dashboard")
@@ -106,7 +106,7 @@ def _revenue(db: Session, org_id: str, p: Period, now: datetime) -> Dict[str, An
 
 def _sources(db: Session, org_id: str, p: Period, now: datetime) -> Dict[str, Any]:
     won = case((Lead.pipeline_stage == "Closed Won", 1), else_=0)
-    money = case((Lead.pipeline_stage == "Closed Won", Lead.deal_value), else_=0)
+    money = case((Lead.pipeline_stage == "Closed Won", func.coalesce(Lead.deal_value, 0)), else_=0)
     rows = (
         db.query(Lead.source, func.count(Lead.id), func.sum(won), func.sum(money))
         .filter(Lead.org_id == org_id, Lead.created_at >= p[0], Lead.created_at < p[1])

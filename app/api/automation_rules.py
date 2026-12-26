@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import require_permission
 from app.database import get_db
-from app.models import AutomationRule, User
+from app.models import AutomationRule, LeadAssignmentChange, User
 from app.services import automation_run
 from app.services.automation import RUNNABLE_ACTIONS, RuleValidationError, validate_rule
 
@@ -260,11 +260,13 @@ def delete_rule(
     current_user: User = Depends(require_permission("org:write")),
     db: Session = Depends(get_db),
 ):
-    """Hard delete, unlike a lead's archive: a rule has no history hanging off
-    it that a row delete would orphan. `lead_assignment_changes.rule_id` is
-    nullable and keeps pointing at nothing, which is the honest record of a
-    decision made by a rule that no longer exists."""
+    """Hard delete, unlike a lead's archive. What the rule already did stays in
+    `lead_assignment_changes`, no longer pointing at it: that column is a real
+    foreign key, so Postgres refuses the delete while any row still does."""
     rule = _get_rule(db, current_user.org_id, rule_id)
+    db.query(LeadAssignmentChange).filter(
+        LeadAssignmentChange.org_id == current_user.org_id, LeadAssignmentChange.rule_id == rule.id,
+    ).update({LeadAssignmentChange.rule_id: None}, synchronize_session=False)
     db.delete(rule)
     db.commit()
     return {"deleted": rule_id}

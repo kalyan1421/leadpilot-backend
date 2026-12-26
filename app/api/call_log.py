@@ -19,7 +19,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import and_, func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user, require_permission
@@ -140,16 +140,14 @@ def sync_call_log(
     # when it actually names a lead in the caller's own org; otherwise fall
     # back to the phone-based match like an entry with no lead_id at all.
     claimed_lead_ids = {e.lead_id for e in payload.entries if e.lead_id}
-    valid_lead_ids = (
-        {
-            row.id
-            for row in db.query(Lead.id).filter(
-                Lead.org_id == current_user.org_id, Lead.id.in_(claimed_lead_ids)
-            )
-        }
-        if claimed_lead_ids
-        else set()
-    )
+    # The phone names a lead by its contact key, other clients by row id.
+    claimed_leads: dict = {}
+    if claimed_lead_ids:
+        for row in db.query(Lead.id, Lead.contact_key).filter(
+            Lead.org_id == current_user.org_id,
+            or_(Lead.id.in_(claimed_lead_ids), Lead.contact_key.in_(claimed_lead_ids)),
+        ):
+            claimed_leads[row.contact_key] = claimed_leads[row.id] = row.id
 
     # Manual upsert (not a DB-level ON CONFLICT) so this works identically
     # against the SQLite test DB and production Postgres — same convention
@@ -168,7 +166,7 @@ def sync_call_log(
     pending_dispositions = []
     newly_answered: List[str] = []
     for entry in payload.entries:
-        claimed = entry.lead_id if entry.lead_id in valid_lead_ids else None
+        claimed = claimed_leads.get(entry.lead_id)
         lead_id = claimed or lead_by_phone.get(_phone_digits(entry.phone))
         row = existing_by_device_id.get(entry.device_call_id)
         # First time we learn this call was answered. Only then, so re-syncing

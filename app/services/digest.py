@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.models import CallLog, ClientVisit, FollowUp, Lead, Notification, User
+from app.models import AudioCall, CallLog, ClientVisit, FollowUp, Lead, Notification, User
 from app.services.dashboard_common import TERMINAL_STAGES
 from app.services.escalations import TYPES as ESCALATION_TYPES
 from app.utils.notifications import add_notification
@@ -38,6 +38,12 @@ def _n(count: int, one: str, many: str) -> str:
     return f"{count} {one if count == 1 else many}"
 
 
+def called_lead_ids(db: Session, org_id: str):
+    """Leads with a call: in a phone's log, or recorded and uploaded."""
+    return db.query(CallLog.lead_id).filter(CallLog.org_id == org_id, CallLog.lead_id.isnot(None)).union(
+        db.query(AudioCall.lead_id).filter(AudioCall.org_id == org_id, AudioCall.lead_id.isnot(None)))
+
+
 def compute(db: Session, org_id: str, *, now: Optional[datetime] = None) -> Dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -47,7 +53,7 @@ def compute(db: Session, org_id: str, *, now: Optional[datetime] = None) -> Dict
     logs = lambda *f: db.query(func.count(CallLog.id)).filter(  # noqa: E731
         CallLog.org_id == org_id, CallLog.called_at >= start, CallLog.called_at < end, *f)
 
-    called = db.query(CallLog.lead_id).filter(CallLog.org_id == org_id, CallLog.lead_id.isnot(None))
+    called = called_lead_ids(db, org_id)
     won = (Lead.pipeline_stage == "Closed Won", Lead.closed_at >= start, Lead.closed_at < end)
     f = {
         "new_leads": count(leads(Lead.created_at >= start, Lead.created_at < end)),

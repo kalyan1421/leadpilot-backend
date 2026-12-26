@@ -553,6 +553,9 @@ def record_assignment(
         note=note,
     )
     db.add(change)
+    # Sessions don't autoflush, and `pick_assignee` counts each person's load
+    # in the database: without this a sweep hands its whole batch to one person.
+    db.flush()
     return change
 
 

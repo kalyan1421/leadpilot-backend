@@ -126,9 +126,9 @@ def weekly_drift_report(self) -> Dict[str, Any]:
 from datetime import timedelta                                      # noqa: E402
 from typing import Iterable, Set, Tuple                             # noqa: E402
 
-from sqlalchemy import func, or_                                    # noqa: E402
+from sqlalchemy import and_, func, not_, or_                                    # noqa: E402
 
-from app.models import LeadAssignmentChange, CallLog, Lead, Notification, User            # noqa: E402
+from app.models import LeadAssignmentChange, CallLog, Lead, Notification, OrgDndEntry, User            # noqa: E402
 from app.models import AudioCall                                    # noqa: E402
 from app.services.automation import (                               # noqa: E402
     matching_rule_id,
@@ -139,7 +139,7 @@ from app.services.automation import (                               # noqa: E402
 )
 from app.services import automation_run                             # noqa: E402
 from app.services.dashboard_common import TERMINAL_STAGES, alert_config, aware  # noqa: E402
-from app.services.dnd import is_dnd                                 # noqa: E402
+from app.services.dnd import is_dnd, normalised                                 # noqa: E402
 from app.utils.memory_bubble import normalize_phone                 # noqa: E402
 from app.utils.notifications import add_notification                # noqa: E402
 from app.workers.locks import get_lock                              # noqa: E402
@@ -409,14 +409,16 @@ def _retry_rule_pool(db, org_id: str, *, now: datetime, notify: bool) -> int:
     """For orgs with re-churn OFF: retry only leads an assignment rule parked
     (outside working hours, or nobody checked in). Leads that were unassigned
     for any other reason are left alone, because nobody asked for them to be
-    handed out."""
-    parked = db.query(LeadAssignmentChange.lead_id).filter(
-        LeadAssignmentChange.org_id == org_id, LeadAssignmentChange.reason == "rule",
-        LeadAssignmentChange.to_user_id.is_(None),
-    )
+    handed out. That includes a lead that was parked once, then owned, then
+    unassigned by hand: any later change takes it out of the waiting list."""
+    changes = db.query(LeadAssignmentChange.lead_id).filter(LeadAssignmentChange.org_id == org_id)
+    waiting = and_(LeadAssignmentChange.reason == "rule", LeadAssignmentChange.to_user_id.is_(None))
+    parked = changes.filter(waiting)
+    handled = changes.filter(not_(waiting))
     pooled = (
         _non_terminal(db.query(Lead).filter(
-            Lead.org_id == org_id, Lead.assigned_to.is_(None), Lead.id.in_(parked)))
+            Lead.org_id == org_id, Lead.assigned_to.is_(None), Lead.dnd.is_(False),
+            Lead.id.in_(parked), ~Lead.id.in_(handled)))
         .order_by(Lead.created_at.asc()).limit(POOL_BATCH).all()
     )
     assigned = _assign_pooled(db, org_id, pooled, now=now, notify=notify) if pooled else 0
@@ -639,9 +641,16 @@ def _resolve_escalations(db, org_id: str, index: _CallIndex, now: datetime) -> i
         )
         .all()
     )
+    # Loaded together: this runs every five minutes, and one query per open
+    # row adds up against a remote database.
+    lead_ids = {r.entity_id for r in open_rows if r.type == SPEED_TO_LEAD_TYPE}
+    call_ids = {r.entity_id for r in open_rows if r.type == MISSED_CALL_TYPE}
+    leads = {x.id: x for x in db.query(Lead).filter(Lead.org_id == org_id, Lead.id.in_(lead_ids))} if lead_ids else {}
+    calls = {x.id: x for x in db.query(CallLog).filter(CallLog.org_id == org_id, CallLog.id.in_(call_ids))} if call_ids else {}
+    blocked = {p for (p,) in db.query(OrgDndEntry.phone).filter(OrgDndEntry.org_id == org_id)} if calls else set()
     for row in open_rows:
         if row.type == SPEED_TO_LEAD_TYPE:
-            lead = db.query(Lead).filter(Lead.id == row.entity_id, Lead.org_id == org_id).first()
+            lead = leads.get(row.entity_id)
             if lead is None:
                 # The lead was archived or deleted out from under the alert.
                 # Leaving it open would suppress every future escalation for
@@ -650,16 +659,18 @@ def _resolve_escalations(db, org_id: str, index: _CallIndex, now: datetime) -> i
                 closed += 1
                 continue
             clock = aware(lead.assigned_at) or aware(lead.created_at)
-            if lead.dnd or index.called_since(lead_id=lead.id, phone_key=_lead_key(lead), since=clock):
+            # A lead closed as won, lost or junk no longer needs a first call.
+            finished = lead.dnd or lead.pipeline_stage in TERMINAL_STAGES
+            if finished or index.called_since(lead_id=lead.id, phone_key=_lead_key(lead), since=clock):
                 _close(row, now)
                 closed += 1
         else:
-            call = db.query(CallLog).filter(CallLog.id == row.entity_id, CallLog.org_id == org_id).first()
+            call = calls.get(row.entity_id)
             if call is None:
                 _close(row, now)
                 closed += 1
                 continue
-            if is_dnd(db, org_id, call.phone) or index.returned_since(
+            if normalised(call.phone) in blocked or index.returned_since(
                 normalize_phone(call.phone), aware(call.called_at)
             ):
                 _close(row, now)
