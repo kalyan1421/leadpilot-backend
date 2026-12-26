@@ -99,11 +99,12 @@ class PreCallBriefGenerator:
         org_context: Optional[Dict[str, Any]] = None,
         memory: Optional[Dict[str, Any]] = None,
         follow_up_note: Optional[str] = None,
+        recent_activity: Optional[str] = None,
         org_id: Optional[str] = None,
         call_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         try:
-            messages = self._messages(lead_name, intent_bucket, org_context, memory, follow_up_note)
+            messages = self._messages(lead_name, intent_bucket, org_context, memory, follow_up_note, recent_activity)
             with gateway.generation_context(call_id=call_id, org_id=org_id):
                 data = self._call(messages)
             if not data:
@@ -161,11 +162,14 @@ class PreCallBriefGenerator:
         org_context: Optional[Dict[str, Any]],
         memory: Optional[Dict[str, Any]],
         follow_up_note: Optional[str],
+        recent_activity: Optional[str] = None,
     ) -> List[Dict[str, str]]:
         follow_up_line = (
             f"\n\nPENDING FOLLOW-UP the telecaller scheduled with themself for this call: {follow_up_note}"
             if follow_up_note else ""
         )
+        if recent_activity:
+            follow_up_line += f"\n\nACTIVITY BETWEEN CALLS (newest first): {recent_activity}"
         user = (
             f"Contact: {lead_name or 'this lead'}"
             + (f" (intent: {intent_bucket})" if intent_bucket else "")
@@ -216,10 +220,11 @@ def generate_precall_brief(
     org_context: Optional[Dict[str, Any]] = None,
     memory: Optional[Dict[str, Any]] = None,
     follow_up_note: Optional[str] = None,
+    recent_activity: Optional[str] = None,
     org_id: Optional[str] = None,
     call_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     return get_generator().generate(
         lead_name=lead_name, intent_bucket=intent_bucket, org_context=org_context,
-        memory=memory, follow_up_note=follow_up_note, org_id=org_id, call_id=call_id,
+        memory=memory, follow_up_note=follow_up_note, recent_activity=recent_activity, org_id=org_id, call_id=call_id,
     )

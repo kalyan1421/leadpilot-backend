@@ -537,6 +537,11 @@ def register_fcm_token(
     token = (body.get("token") or "").strip()
     if not token:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="token is required")
+    # A shared phone has one token: whoever signs in takes it over, or the last
+    # person's lead names keep arriving on it.
+    db.query(User).execution_options(**_ALL_TENANTS).filter(
+        User.fcm_token == token, User.id != current_user.id
+    ).update({User.fcm_token: None}, synchronize_session=False)
     current_user.fcm_token = token
     db.commit()
 

@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user, require_role
 from app.api.whatsapp_templates import _lead_or_404
+from app.services.dnd import refuse_if_dnd
 from app.config import settings
 from app.database import get_db
 from app.models import OrgFile, User
@@ -135,6 +136,7 @@ def _public_base(request: Request) -> str:
 def share_file(lead_id: str, body: Dict[str, Any], request: Request,
                user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     lead = _lead_or_404(db, user, lead_id)
+    refuse_if_dnd(db, lead)
     f = _file_or_404(db, user.org_id, str(body.get("file_id") or ""))
     if f.archived_at is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, detail="That file has been archived")

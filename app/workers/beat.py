@@ -37,6 +37,12 @@ BEAT_SCHEDULE = {
         "schedule": crontab(minute=30, hour=21, day_of_week="sun"),
         "options": {"queue": "default"},
     },
+    # R15 — morning digest, 09:00 IST == 03:30 UTC.
+    "daily-digest": {
+        "task": "leadpilot.daily_digest",
+        "schedule": crontab(minute=30, hour=3),
+        "options": {"queue": "default"},
+    },
     # R4 — take stale leads off owners who never called them.
     #
     # SCHEDULED, BUT INERT until an org opts in: the task itself skips every

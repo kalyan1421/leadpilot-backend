@@ -1,7 +1,7 @@
 """Per-org do-not-call list. A DND lead stays visible but is never served by the calling queue.
 
-Founder/admin only, and deliberately small: add a number, list what is
-suppressed, take a number off again. The behaviour that matters is in
+The list is founder/admin only: add a number, list what is suppressed, take a
+number off again. A telecaller may only add a lead of their own. The behaviour that matters is in
 `app/services/dnd.py` — most of all that marking a number never deletes the
 lead or its history, and that a re-enquiry cannot clear the flag.
 """
@@ -14,7 +14,7 @@ from typing import Any, Dict
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_role
+from app.api.auth import get_current_user, require_role
 from app.database import get_db
 from app.models import User
 from app.schemas_ingest import DndEntryCreate
@@ -70,6 +70,26 @@ def add_dnd(
     # caller is told which of the two happened.
     body["created"] = created
     return body
+
+
+@router.post("/lead/{lead_id}", status_code=status.HTTP_201_CREATED)
+def add_dnd_for_lead(
+    lead_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """A telecaller records that THIS lead asked not to be called. Adding only:
+    lifting a suppression stays with the founder."""
+    from app.api.whatsapp_templates import _lead_or_404
+
+    lead = _lead_or_404(db, current_user, lead_id)
+    entry, created = dnd_service.add_entry(
+        db, current_user.org_id, current_user,
+        phone=lead.phone or "", reason="Asked not to be called", source="request",
+    )
+    if entry is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="This lead has no valid phone number.")
+    return {**dnd_service.serialize(entry, created_by_name=current_user.name), "created": created}
 
 
 @router.delete("/{entry_id}", status_code=status.HTTP_200_OK)

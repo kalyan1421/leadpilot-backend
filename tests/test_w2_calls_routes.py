@@ -16,6 +16,7 @@ from app.main import app
 
 CALLS_ROUTES = [
     ("GET", "/api/calls/count", None),
+    ("GET", "/api/calls/list", 200),
     ("GET", "/api/calls/{call_id}", None),
     ("GET", "/api/calls/{call_id}/audio", None),
     ("GET", "/api/calls/{call_id}/transcript", None),

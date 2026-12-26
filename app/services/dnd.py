@@ -178,3 +178,12 @@ def serialize(entry: OrgDndEntry, *, created_by_name: Optional[str] = None) -> D
         "created_by_name": created_by_name,
         "created_at": entry.created_at.isoformat() if entry.created_at else None,
     }
+
+
+def refuse_if_dnd(db: Session, lead) -> None:
+    """409 before any outbound message to a suppressed number. Asks the list as
+    well as the flag, in case the flag was cleared by hand."""
+    from fastapi import HTTPException
+
+    if lead.dnd or is_dnd(db, lead.org_id, lead.phone):
+        raise HTTPException(409, detail="This lead asked not to be contacted, so messages are blocked.")

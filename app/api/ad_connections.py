@@ -31,7 +31,7 @@ CONFIG_KEYS = {
 }
 SECRET_KEYS = {
     "meta": ("access_token",),
-    "google": ("developer_token", "client_id", "client_secret", "refresh_token"),
+    "google": ("client_id", "client_secret", "refresh_token"),
 }
 
 

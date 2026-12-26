@@ -29,15 +29,16 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.auth import require_permission
 from app.database import get_db
-from app.models import AutomationRule, User
-from app.services.automation import RuleValidationError, validate_rule
+from app.models import AutomationRule, LeadAssignmentChange, User
+from app.services import automation_run
+from app.services.automation import RUNNABLE_ACTIONS, RuleValidationError, validate_rule
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,9 @@ def _rule_json(rule: AutomationRule) -> Dict[str, Any]:
         "guards": rule.guards,
         "created_at": rule.created_at.isoformat() if rule.created_at else None,
         "updated_at": rule.updated_at.isoformat() if rule.updated_at else None,
+        # False for an action type nothing carries out yet, so no screen can
+        # show it as working.
+        "runs": (rule.action or {}).get("type") in ("assign", *RUNNABLE_ACTIONS),
     }
 
 
@@ -124,6 +128,22 @@ def list_rules(
     """Every rule in evaluation order, enabled or not — a disabled rule is
     still part of the list the founder is reasoning about."""
     return {"rules": [_rule_json(r) for r in _org_rules(db, current_user.org_id)]}
+
+
+@router.get("/presets")
+def list_presets(current_user: User = Depends(require_permission("org:write"))):
+    """The ready-made automations, with the settings each one asks for."""
+    return {"presets": automation_run.PRESETS}
+
+
+@router.get("/runs")
+def list_runs(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: User = Depends(require_permission("org:write")),
+    db: Session = Depends(get_db),
+):
+    """What the automations did in the last 30 days, and what they skipped."""
+    return automation_run.recent_runs(db, current_user.org_id, limit=limit)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -240,11 +260,13 @@ def delete_rule(
     current_user: User = Depends(require_permission("org:write")),
     db: Session = Depends(get_db),
 ):
-    """Hard delete, unlike a lead's archive: a rule has no history hanging off
-    it that a row delete would orphan. `lead_assignment_changes.rule_id` is
-    nullable and keeps pointing at nothing, which is the honest record of a
-    decision made by a rule that no longer exists."""
+    """Hard delete, unlike a lead's archive. What the rule already did stays in
+    `lead_assignment_changes`, no longer pointing at it: that column is a real
+    foreign key, so Postgres refuses the delete while any row still does."""
     rule = _get_rule(db, current_user.org_id, rule_id)
+    db.query(LeadAssignmentChange).filter(
+        LeadAssignmentChange.org_id == current_user.org_id, LeadAssignmentChange.rule_id == rule.id,
+    ).update({LeadAssignmentChange.rule_id: None}, synchronize_session=False)
     db.delete(rule)
     db.commit()
     return {"deleted": rule_id}

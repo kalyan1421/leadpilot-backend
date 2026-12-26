@@ -46,7 +46,7 @@ from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.attendance import IST, _today_ist
-from app.models import Attendance, AudioCall, Lead, LeadAnalysis, User
+from app.models import Attendance, AudioCall, CallLog, Lead, LeadAnalysis, User
 from app.services.dashboard_common import (
     ALERT_DEFAULTS,
     DEFAULT_WINDOW_DAYS,
@@ -115,7 +115,7 @@ class CallRow:
 def _call_rows(
     db: Session,
     org_id: str,
-    telecaller_ids: List[str],
+    telecaller_ids: Optional[List[str]],
     start: Optional[datetime],
     end: Optional[datetime],
     *,
@@ -124,8 +124,9 @@ def _call_rows(
 ) -> List[CallRow]:
     """Calls for these telecallers in `[start, end)`, newest first, each with
     its completed analysis LEFT JOINed on (so unanalysed calls still count as
-    calls). One statement; `offset`/`limit` page it for the call log."""
-    if not telecaller_ids:
+    calls). One statement; `offset`/`limit` page it for the call log.
+    `telecaller_ids=None` means the whole org."""
+    if telecaller_ids is not None and not telecaller_ids:
         return []
     query = (
         db.query(
@@ -137,8 +138,10 @@ def _call_rows(
             LeadAnalysis,
             and_(LeadAnalysis.call_id == AudioCall.call_id, LeadAnalysis.status == "completed"),
         )
-        .filter(AudioCall.org_id == org_id, AudioCall.telecaller_id.in_(telecaller_ids))
+        .filter(AudioCall.org_id == org_id)
     )
+    if telecaller_ids is not None:
+        query = query.filter(AudioCall.telecaller_id.in_(telecaller_ids))
     if start is not None:
         query = query.filter(AudioCall.timestamp >= start)
     if end is not None:
@@ -382,7 +385,7 @@ def _start_of_today_ist() -> datetime:
     # "Today" is bucketed in IST (see attendance.py) — using the UTC calendar
     # date would miss a just-checked-in telecaller's Attendance row during the
     # ~5.5h window where IST's date is already ahead of UTC's.
-    return datetime.combine(_today_ist(), datetime.min.time(), tzinfo=IST)
+    return datetime.combine(_today_ist(), datetime.min.time(), tzinfo=IST).astimezone(timezone.utc)
 
 
 def team_status(db: Session, user: User, *, days: Optional[int] = DEFAULT_WINDOW_DAYS) -> Dict[str, Any]:
@@ -736,3 +739,35 @@ def call_log(
     calls = _call_rows(db, org_id, [telecaller_id], start, end, offset=skip, limit=limit)
     leads_by_key = _leads_for_calls(db, org_id, calls)
     return {"calls": [call_row(c, leads_by_key) for c in calls], "total": total, "skip": skip, "limit": limit}
+
+
+def org_calls(
+    db: Session, org_id: str, *, telecaller_ids: Optional[List[str]] = None, start: Optional[datetime] = None,
+    end: Optional[datetime] = None, skip: int = 0, limit: int = 50,
+) -> Dict[str, Any]:
+    """Every recorded call in the org, newest first, with who made it and the
+    outcome they tapped. Calls by founders and admins are included."""
+    base = db.query(func.count(AudioCall.call_id)).filter(AudioCall.org_id == org_id)
+    if telecaller_ids:
+        base = base.filter(AudioCall.telecaller_id.in_(telecaller_ids))
+    if start is not None:
+        base = base.filter(AudioCall.timestamp >= start)
+    if end is not None:
+        base = base.filter(AudioCall.timestamp < end)
+    calls = _call_rows(db, org_id, telecaller_ids or None, start, end, offset=skip, limit=limit)
+    leads_by_key = _leads_for_calls(db, org_id, calls)
+    names = dict(db.query(User.id, User.name).filter(User.org_id == org_id))
+    outcomes = dict(
+        db.query(CallLog.audio_call_id, CallLog.disposition).filter(
+            CallLog.org_id == org_id, CallLog.disposition.isnot(None),
+            CallLog.audio_call_id.in_([c.call_id for c in calls] or [""]),
+        )
+    )
+    return {
+        "calls": [
+            {**call_row(c, leads_by_key), "telecaller_id": c.telecaller_id,
+             "telecaller_name": names.get(c.telecaller_id), "disposition": outcomes.get(c.call_id)}
+            for c in calls
+        ],
+        "total": base.scalar() or 0, "skip": skip, "limit": limit,
+    }

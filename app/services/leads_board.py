@@ -50,10 +50,12 @@ from sqlalchemy.orm import Session
 from app.database import INCLUDE_ARCHIVED_LEADS
 from app.models import (
     AudioCall,
+    CallLog,
     ClientPackage,
     ClientVisit,
     Lead,
     LeadAnalysis,
+    LeadAssignmentChange,
     LeadStageChange,
     User,
 )
@@ -541,7 +543,15 @@ def _move_stage(db: Session, lead: Lead, actor: User, body: Dict[str, Any]) -> s
     log_stage_change(db, lead, actor, previous_stage, body.get("note"))
     notify_stage_change(db, lead, actor, previous_stage)
     db.commit()
+    _stage_automations(db, lead, actor, previous_stage)
     return previous_stage
+
+
+def _stage_automations(db: Session, lead: Lead, actor: User, previous_stage: str) -> None:
+    from app.services import automation_run  # local: avoids an import cycle
+
+    if lead.pipeline_stage != previous_stage:
+        automation_run.fire(db, lead, "stage_changed", event={"stage": lead.pipeline_stage}, actor_id=actor.id)
 
 
 def update_stage(
@@ -754,7 +764,47 @@ def lead_detail(db: Session, user: User, lead_id: str) -> Dict[str, Any]:
             else None
         ),
         "duplicates": duplicates,
+        "activity": _activity(db, org_id, lead, people) if lead else [],
     }
+
+
+_LOGGED_CALL = {"inbound": "Incoming call", "outbound": "Outgoing call", "missed": "Missed call"}
+_LOGGED_OUTCOME = {
+    "no_answer": "no answer", "busy": "busy", "switched_off": "switched off", "wrong_number": "wrong number",
+    "call_back": "asked for a call back", "connected": "spoke",
+}
+
+
+def _activity(db: Session, org_id: str, lead: Lead, people: Dict[str, str], limit: int = 40) -> List[Dict[str, Any]]:
+    """Everything on this lead that is not a recorded call (those are
+    `touchpoints`): shares, opened files, notes, automations, repeat enquiries
+    and calls that left no recording. Newest first."""
+    from app.services.leads_intel import enquiry_history
+    from app.services.touchpoints import KIND_WHATSAPP_SHARED, touchpoints_for_lead
+
+    rows: List[Dict[str, Any]] = []
+
+    def add(kind: str, summary: Optional[str], at, by: Optional[str] = None) -> None:
+        rows.append({"kind": kind, "summary": summary or "", "at": aware(at).isoformat() if at else None, "by": by})
+
+    for t in touchpoints_for_lead(db, org_id=org_id, lead_id=lead.id, limit=limit):
+        summary = f"WhatsApp message shared: {t.summary}" if t.kind == KIND_WHATSAPP_SHARED else t.summary
+        add(t.kind, summary, t.occurred_at, people.get(t.user_id))
+    for c in (
+        db.query(CallLog)
+        .filter(CallLog.org_id == org_id, CallLog.lead_id == lead.id, CallLog.audio_call_id.is_(None))
+        .order_by(CallLog.called_at.desc()).limit(limit)
+    ):
+        outcome = _LOGGED_OUTCOME.get(c.disposition)
+        add("call", f"{_LOGGED_CALL.get(c.direction, 'Call')}{f', {outcome}' if outcome else ''}",
+            c.called_at, people.get(c.telecaller_id))
+    for e in enquiry_history(db, lead.id):
+        via = f" via {e['source']}" if e["source"] else ""
+        rows.append({"kind": "enquiry", "summary": e["label"] + via,
+                     "at": e["received_at"], "by": None})
+    rows.sort(key=lambda r: aware(datetime.fromisoformat(r["at"])) if r["at"] else
+              datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    return rows[:limit]
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +841,7 @@ def update_details(
     previous_assigned_to = lead.assigned_to
     requested_assigned_to = body.get("assigned_to") if "assigned_to" in body else previous_assigned_to
     converting = body.get("is_client") is True
+    stage_before = lead.pipeline_stage
 
     if "is_client" in body:
         if not isinstance(body["is_client"], bool):
@@ -832,6 +883,10 @@ def update_details(
             setattr(lead, field, body[field])
 
     if requested_assigned_to != previous_assigned_to:
+        db.add(LeadAssignmentChange(
+            id=str(uuid.uuid4()), org_id=lead.org_id, lead_id=lead.id, reason="manual",
+            from_user_id=previous_assigned_to, to_user_id=requested_assigned_to or None,
+        ))
         assigned_to = (
             db.query(User).filter(User.id == requested_assigned_to, User.org_id == actor.org_id).first()
             if requested_assigned_to
@@ -853,6 +908,7 @@ def update_details(
             actor_name=actor.name,
         )
     db.commit()
+    _stage_automations(db, lead, actor, stage_before)
     db.refresh(lead)
     if requested_assigned_to and requested_assigned_to != previous_assigned_to:
         push(
@@ -907,11 +963,12 @@ def delete_lead(db: Session, actor: User, lead_id: str, *, permanent: bool) -> D
     """Archive (default) sets `deleted_at`/`deleted_by`: the lead vanishes from
     every list and aggregate (enforced centrally) but the row and its history
     survive. Permanent physically deletes the row plus the records that are
-    meaningless without it (stage history, pending follow-ups); call-log rows
+    meaningless without it (stage and owner history, enquiries, activity, file
+    links, pending follow-ups); call-log rows
     are kept with `lead_id` cleared — they're records of work a telecaller
     actually did. Recordings, transcripts and analyses are NOT deleted in
     either mode: they're the org's record of calls that really happened."""
-    from app.models import CallLog, FollowUp
+    from app.models import ConversionUpload, FileShare, FollowUp, LeadEnquiry, LeadTouchpoint
 
     lead = _load_lead_including_archived(db, lead_id, actor.org_id)
     lead_name = lead.name or lead.contact_key
@@ -950,6 +1007,14 @@ def delete_lead(db: Session, actor: User, lead_id: str, *, permanent: bool) -> D
             "message": f"{lead_name} was archived. Its call history is unchanged and it can be restored.",
         }
 
+    # Visits and packages hold what the client paid. Refuse rather than erase
+    # the money along with the lead.
+    if any(db.query(m.id).filter(m.lead_id == lead.id).first() for m in (ClientVisit, ClientPackage)):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail=f"{lead_name} has visits or payments recorded, so it can't be permanently deleted. Archive it instead.",
+        )
+
     # Permanent. Logged BEFORE the delete — afterwards there is no row left to
     # identify what was destroyed, and this is the only remaining trace of it.
     logger.warning(
@@ -960,6 +1025,8 @@ def delete_lead(db: Session, actor: User, lead_id: str, *, permanent: bool) -> D
         synchronize_session=False
     )
     follow_ups = db.query(FollowUp).filter(FollowUp.lead_id == lead.id).delete(synchronize_session=False)
+    for model in (LeadAssignmentChange, LeadTouchpoint, LeadEnquiry, FileShare, ConversionUpload):
+        db.query(model).filter(model.lead_id == lead.id).delete(synchronize_session=False)
     call_logs = (
         db.query(CallLog)
         .filter(CallLog.lead_id == lead.id)

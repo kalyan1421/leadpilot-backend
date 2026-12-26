@@ -68,6 +68,7 @@ RETRY_DELAYS = {
 }
 FIRST_NO_ANSWER_DELAY = timedelta(hours=2)
 REPEAT_NO_ANSWER_DELAY = timedelta(days=1)
+EARLY_CALL_GRACE = timedelta(minutes=15)
 
 #: Prefix on every note this module writes. It is the only marker that tells an
 #: automatically-scheduled retry apart from one a human typed, which is what
@@ -162,6 +163,16 @@ def _existing_auto_follow_up(db: Session, call_log: CallLog) -> Optional[FollowU
     )
 
 
+def _withdraw_retry(db: Session, call_log: CallLog) -> None:
+    """The outcome is being corrected, so the retry its first answer scheduled
+    goes too. One left by an earlier call is not this call's to remove."""
+    row = _existing_auto_follow_up(db, call_log)
+    recorded = _aware(call_log.disposition_at)
+    if row is not None and _aware(row.created_at) >= recorded - timedelta(minutes=1):
+        db.delete(row)
+        db.flush()
+
+
 def _schedule_retry(
     db: Session, call_log: CallLog, *, due_at: datetime, note: str
 ) -> tuple[FollowUp, bool]:
@@ -203,6 +214,28 @@ def _schedule_retry(
     db.add(row)
     db.flush()
     return row, True
+
+
+def complete_due_follow_ups(db: Session, call_log: CallLog) -> None:
+    """The call that was due has been made. Without this the old callback stays
+    open: top of the queue forever, and counted as missed on the dashboard."""
+    called_at = _aware(call_log.called_at)
+    if not call_log.lead_id or called_at is None:
+        return
+    for row in db.query(FollowUp).filter(
+        FollowUp.org_id == call_log.org_id, FollowUp.telecaller_id == call_log.telecaller_id,
+        FollowUp.lead_id == call_log.lead_id, FollowUp.completed_at.is_(None),
+    ):
+        # A few minutes early still counts as keeping the appointment.
+        if _aware(row.due_at) <= called_at + EARLY_CALL_GRACE:
+            row.completed_at = called_at
+
+
+def _is_do_not_call(db: Session, call_log: CallLog) -> bool:
+    if not call_log.lead_id:
+        return False
+    lead = db.query(Lead).filter(Lead.id == call_log.lead_id).first()
+    return bool(lead and lead.dnd)
 
 
 def _mark_wrong_number(db: Session, call_log: CallLog, actor: User) -> tuple[bool, bool]:
@@ -332,8 +365,11 @@ def apply_disposition(
             call_log=call_log, follow_up=existing, already_recorded=True
         )
 
+    if call_log.disposition_at is not None:
+        _withdraw_retry(db, call_log)
     call_log.disposition = disposition
     call_log.disposition_at = datetime.now(timezone.utc)
+    complete_due_follow_ups(db, call_log)
     db.flush()
 
     if disposition == WRONG_NUMBER:
@@ -350,7 +386,14 @@ def apply_disposition(
         # noise on every single answered call.
         return DispositionOutcome(call_log=call_log)
 
-    now = datetime.now(timezone.utc)
+    if disposition != CALL_BACK and _is_do_not_call(db, call_log):
+        # Never schedule an automatic retry to someone who asked us to stop.
+        return DispositionOutcome(call_log=call_log)
+
+    # Counted from the call, not from when a phone with no signal got to report
+    # it; never in the past, which would arrive already overdue.
+    received = datetime.now(timezone.utc)
+    now = min(_aware(call_log.called_at) or received, received)
     if disposition == NO_ANSWER:
         repeat = _no_answer_streak(db, call_log) > 1
         due_at = now + (REPEAT_NO_ANSWER_DELAY if repeat else FIRST_NO_ANSWER_DELAY)
@@ -361,6 +404,8 @@ def apply_disposition(
     else:
         due_at = now + RETRY_DELAYS[disposition]
         auto_note = _NOTES[disposition]
+    if disposition != CALL_BACK:
+        due_at = max(due_at, received)
 
     if note:
         auto_note = f"{auto_note} — {note.strip()}"
