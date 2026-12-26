@@ -206,7 +206,7 @@ def _schedule_retry(
     return row, True
 
 
-def _complete_due_follow_ups(db: Session, call_log: CallLog) -> None:
+def complete_due_follow_ups(db: Session, call_log: CallLog) -> None:
     """The call that was due has been made. Without this the old callback stays
     open: top of the queue forever, and counted as missed on the dashboard."""
     called_at = _aware(call_log.called_at)
@@ -357,7 +357,7 @@ def apply_disposition(
 
     call_log.disposition = disposition
     call_log.disposition_at = datetime.now(timezone.utc)
-    _complete_due_follow_ups(db, call_log)
+    complete_due_follow_ups(db, call_log)
     db.flush()
 
     if disposition == WRONG_NUMBER:

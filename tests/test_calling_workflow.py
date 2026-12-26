@@ -149,6 +149,34 @@ def test_an_outcome_completes_the_callback_that_was_due(client, db_session):
     assert due.completed_at is not None and future.completed_at is None
 
 
+@pytest.mark.parametrize("seconds,done", [(90, True), (0, False)])
+def test_only_an_answered_call_without_an_outcome_completes_the_callback(client, db_session, seconds, done):
+    _, org = _register(client)
+    me, headers = _telecaller(client, db_session, org)
+    lead = _lead(db_session, org, me.id)
+    due = _follow_up(db_session, lead, me, NOW)
+    entry = {"device_call_id": "d1", "phone": lead.phone, "direction": "outbound",
+             "duration_seconds": seconds, "called_at": NOW.isoformat()}
+
+    def sync():
+        assert client.post("/api/call-log/sync", headers=headers, json={"entries": [entry]}).status_code == 200
+        db_session.refresh(due)
+
+    sync()
+    assert (due.completed_at is not None) is done
+    if done:
+        # Reopened by hand: the phone sending the same call again leaves it be.
+        due.completed_at = None
+        db_session.commit()
+        sync()
+        assert due.completed_at is None
+    else:
+        # The phone reports the talk time a moment later.
+        entry["duration_seconds"] = 30
+        sync()
+        assert due.completed_at is not None
+
+
 def test_no_retry_is_scheduled_for_a_do_not_call_lead(client, db_session):
     _, org = _register(client)
     me, _h = _telecaller(client, db_session, org)

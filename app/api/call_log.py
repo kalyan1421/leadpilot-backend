@@ -28,7 +28,7 @@ from app.models import AudioCall, CallLog, Lead, User
 from app.services import automation_run
 from app.services.automation import IST
 from app.services.dashboard_common import aware
-from app.services.dispositions import apply_disposition
+from app.services.dispositions import apply_disposition, complete_due_follow_ups
 from app.utils.notifications import add_notification
 from app.schemas_call_log import (
     CallDispositionRequest,
@@ -166,10 +166,15 @@ def sync_call_log(
     new_entries = 0
     linked_entries = 0
     pending_dispositions = []
+    newly_answered: List[str] = []
     for entry in payload.entries:
         claimed = entry.lead_id if entry.lead_id in valid_lead_ids else None
         lead_id = claimed or lead_by_phone.get(_phone_digits(entry.phone))
         row = existing_by_device_id.get(entry.device_call_id)
+        # First time we learn this call was answered. Only then, so re-syncing
+        # an old call cannot close a follow-up somebody has since reopened.
+        if entry.duration_seconds > 0 and (row is None or not row.duration_seconds):
+            newly_answered.append(entry.device_call_id)
         if row is not None:
             row.duration_seconds = entry.duration_seconds
             row.direction = entry.direction
@@ -188,6 +193,7 @@ def sync_call_log(
                 lead_id=lead_id,
             )
             db.add(row)
+            existing_by_device_id[entry.device_call_id] = row
             new_entries += 1
             if lead_id:
                 linked_entries += 1
@@ -199,6 +205,11 @@ def sync_call_log(
     # disposition history back out of the table (the no-answer ladder), so
     # every row in this batch must be visible to that query first.
     db.flush()
+    # The outcome sheet is optional, so an answered call keeps its callback
+    # even when no outcome was picked. An unanswered one with no outcome leaves
+    # the callback open: nothing has scheduled a retry to replace it.
+    for device_call_id in newly_answered:
+        complete_due_follow_ups(db, existing_by_device_id[device_call_id])
     recorded = 0
     scheduled = 0
     fresh: List[tuple] = []
