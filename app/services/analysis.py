@@ -205,6 +205,7 @@ def ensure_record(db: Session, call_id: str, org_id: Optional[str]) -> LeadAnaly
 def write_outcome(db: Session, record: LeadAnalysis, outcome: AnalysisOutcome) -> LeadAnalysis:
     """Persist an outcome: JSON blobs + typed columns on success; on failure
     the blobs are emptied and every score column is NULL. Committed."""
+    previous = record.lead_verdict
     if outcome.ok:
         payload = outcome.payload
         for field in JSON_FIELDS:
@@ -221,6 +222,10 @@ def write_outcome(db: Session, record: LeadAnalysis, outcome: AnalysisOutcome) -
         record.status = "failed"
         record.error = outcome.error or "Automatic analysis failed"
     db.commit()
+    if outcome.ok:
+        from app.services import automation_run  # local: avoids an import cycle
+
+        automation_run.verdict_written(db, record, previous)
     return record
 
 

@@ -137,6 +137,7 @@ from app.services.automation import (                               # noqa: E402
     rechurn_count,
     eligible_telecaller_ids,
 )
+from app.services import automation_run                             # noqa: E402
 from app.services.dashboard_common import TERMINAL_STAGES, alert_config, aware  # noqa: E402
 from app.services.dnd import is_dnd                                 # noqa: E402
 from app.utils.memory_bubble import normalize_phone                 # noqa: E402
@@ -669,6 +670,7 @@ def _resolve_escalations(db, org_id: str, index: _CallIndex, now: datetime) -> i
 def _escalate_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify: bool) -> Dict[str, Any]:
     result = {"speed_to_lead": 0, "missed_call": 0, "closed": 0, "suppressed": 0, "ceiling_hit": False}
 
+    breached: List[Lead] = []
     floor = now - timedelta(hours=max(SPEED_TO_LEAD_LOOKBACK_HOURS, MISSED_CALL_LOOKBACK_HOURS))
     oldest_open = (
         db.query(func.min(Notification.created_at))
@@ -741,6 +743,7 @@ def _escalate_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify
                     {"type": SPEED_TO_LEAD_TYPE, "lead_id": lead.id},
                 )
             already.add(lead.id)
+            breached.append(lead)
 
     missed_minutes = cfg["missed_call_minutes"]
     if missed_minutes > 0:
@@ -791,6 +794,9 @@ def _escalate_org(db, org_id: str, cfg: Dict[str, int], *, now: datetime, notify
             already.add(call.id)
 
     db.commit()
+    if notify:
+        for lead in breached:
+            automation_run.fire(db, lead, "sla_breached", now=now)
     return result
 
 

@@ -11,7 +11,7 @@ from app.api.auth import get_current_user, require_permission, require_role
 from app.database import get_db
 from app.models import User
 from app.services import ask as ask_service
-from app.services import call_queue, digest, escalations
+from app.services import call_queue, caller_directory, digest, escalations
 
 router = APIRouter(prefix="/api", tags=["workflow"])
 
@@ -24,6 +24,12 @@ def get_queue(limit: int = Query(100, ge=1, le=300), user: User = Depends(get_cu
               db: Session = Depends(get_db)):
     """The caller's own leads in calling order, each with the reason it is there."""
     return call_queue.build_queue(db, user, limit=limit)
+
+
+@router.get("/telecaller/caller-directory")
+def get_caller_directory(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """The caller's own leads, small enough to keep on the phone for caller ID."""
+    return caller_directory.build(db, user)
 
 
 @router.get("/escalations")

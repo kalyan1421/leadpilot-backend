@@ -868,6 +868,9 @@ def create_lead(db: Session, current_user, payload: Dict[str, Any]) -> Dict[str,
             title="New lead assigned", body=f"{lead.name} has been assigned to you",
             data={"type": "lead_assigned", "lead_id": lead.id},
         )
+    from app.services import automation_run  # local: avoids an import cycle
+
+    automation_run.fire(db, lead, "lead_created", actor_id=current_user.id)
     return {
         "contact_key": result.contact_key,
         "name": lead.name,
@@ -960,7 +963,7 @@ def lead_detail_for_telecaller(contact_key: str, db: Session, current_user) -> D
     """
     # Memory depends on history (this module); lead detail composes both, so
     # the import is local to keep the package's dependency order one-way.
-    from app.services import memory
+    from app.services import automation_run, memory
     from app.services.touchpoints import timeline_payload, touchpoints_for_lead
 
     org_id = current_user.org_id
@@ -1016,6 +1019,11 @@ def lead_detail_for_telecaller(contact_key: str, db: Session, current_user) -> D
         "activity": timeline_payload(
             touchpoints_for_lead(db, org_id=org_id, lead_id=lead_row.id, limit=20)
         ) if lead_row else [],
+        # Messages an automation prepared that nobody has shared yet.
+        "suggested_messages": (
+            automation_run.open_offers(db, org_id, [lead_row.id]).get(lead_row.id, [])
+            if lead_row and not lead_row.dnd else []
+        ),
     }
 
 

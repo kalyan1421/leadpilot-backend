@@ -41,6 +41,7 @@ from app.database import get_db
 from app.db.tenancy import tenant
 from app.models import LeadSource
 from app.ratelimit import limiter
+from app.services import automation_run
 from app.services import lead_sources as sources_service
 from app.services.leads_intel import (
     SYSTEM_ACTOR,
@@ -188,6 +189,9 @@ def _ingest_for_source(
             body=f"{lead.name} has been assigned to you",
             data={"type": "lead_assigned", "lead_id": lead.id},
         )
+
+    automation_run.fire(
+        db, lead, "re_enquiry" if result.status is LeadCreateStatus.RE_ENQUIRY else "lead_created")
 
     logger.info("ingest.accepted source_id=%s org_id=%s status=%s lead_id=%s",
                 source.id, source.org_id, result.status.value, lead.id)

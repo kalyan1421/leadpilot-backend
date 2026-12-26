@@ -25,10 +25,9 @@ for the same reason.
 WHY ONE TABLE FOR ASSIGNMENT AND AUTOMATION
 -------------------------------------------
 See `AutomationRule`'s docstring: assignment is simply the rule whose trigger
-is `lead_created` and whose action is `assign`. Only `assign` is executed
-today; the other action types validate and persist so the founder automations
-that ship later plug into this evaluator instead of growing a second one that
-disagrees with it.
+is `lead_created` and whose action is `assign`. This module matches rules and
+decides ownership; `app.services.automation_run` carries out every other action
+through the same `rule_matches`.
 """
 
 from __future__ import annotations
@@ -43,11 +42,15 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models import Attendance, AudioCall, AutomationRule, Lead, LeadAssignmentChange, User
-from app.services.dashboard_common import merge_alert_config
+from app.models import Attendance, AudioCall, AutomationRule, Lead, LeadAssignmentChange, User, WhatsappTemplate
+from app.services.dashboard_common import KANBAN_STAGES, merge_alert_config
 from app.services.leads_intel import pick_telecaller_for_assignment
 
 logger = logging.getLogger(__name__)
+
+# Spelled out rather than imported: dispositions pulls in the notification
+# stack. A test pins the two together.
+DISPOSITIONS = ("no_answer", "busy", "switched_off", "wrong_number", "call_back", "connected")
 
 # Every org today is India-based and `attendance.py` buckets its calendar days
 # in IST; a rule that says "09:00–18:00" means IST unless it says otherwise.
@@ -88,6 +91,20 @@ ACTION_EMITS: Dict[str, Optional[str]] = {
     "create_lead": "lead_created",
 }
 ACTION_TYPES = tuple(ACTION_EMITS)
+
+# What `automation_run` can carry out. The other types stay saveable (existing
+# rules must keep loading) but the API marks them as not running.
+RUNNABLE_ACTIONS = ("notify", "prepare_whatsapp", "schedule_follow_up")
+
+NOTIFY_TARGETS = ("founders", "owner")
+MAX_FOLLOW_UP_HOURS = 24 * 30
+
+# The one extra condition each trigger can be narrowed by, and its vocabulary.
+EVENT_CONDITIONS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "verdict_set": ("verdict", ("Hot", "Warm", "Cold", "Junk")),
+    "stage_changed": ("stage", tuple(KANBAN_STAGES)),
+    "disposition_logged": ("disposition", DISPOSITIONS),
+}
 
 # `specific`      one named telecaller
 # `round_robin`   least-loaded over a named subset (empty subset = whole team)
@@ -152,6 +169,7 @@ def rule_matches(
     language: Optional[str] = None,
     service: Optional[str] = None,
     deal_value: Optional[int] = None,
+    event: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Every condition present on the rule must hold (AND). An empty/absent
     `match` is the catch-all rule, which is legitimate and is why order
@@ -159,7 +177,9 @@ def rule_matches(
     match = rule.match if isinstance(rule.match, dict) else {}
     if not match:
         return True
-    for field, actual in (("source", source), ("language", language), ("service", service)):
+    facts = [("source", source), ("language", language), ("service", service)]
+    facts += [(field, (event or {}).get(field)) for field, _ in EVENT_CONDITIONS.values()]
+    for field, actual in facts:
         if field in match and match[field] not in (None, "", []):
             if not _match_text(match[field], actual):
                 return False
@@ -561,12 +581,15 @@ def rechurn_count(db: Session, lead_id: str) -> int:
 # Validation (save time)
 # ---------------------------------------------------------------------------
 
-def _validated_match(raw: Any) -> Optional[Dict[str, Any]]:
+def _validated_match(raw: Any, trigger: str) -> Optional[Dict[str, Any]]:
     if raw in (None, {}):
         return None
     if not isinstance(raw, dict):
         raise RuleValidationError("match must be an object")
     allowed = {"source", "language", "service", "value_min", "value_max"}
+    event_field, vocabulary = EVENT_CONDITIONS.get(trigger, (None, ()))
+    if event_field:
+        allowed.add(event_field)
     unknown = set(raw) - allowed
     if unknown:
         raise RuleValidationError(f"unknown match field(s): {', '.join(sorted(unknown))}")
@@ -581,6 +604,12 @@ def _validated_match(raw: Any) -> Optional[Dict[str, Any]]:
                 out[field] = items
         else:
             out[field] = str(value).strip()
+    if event_field and raw.get(event_field) not in (None, "", []):
+        value = raw[event_field]
+        items = list(value) if isinstance(value, (list, tuple)) else [value]
+        if any(item not in vocabulary for item in items):
+            raise RuleValidationError(f"{event_field} must be one of: {', '.join(vocabulary)}")
+        out[event_field] = items if isinstance(value, (list, tuple)) else value
     for field in ("value_min", "value_max"):
         value = raw.get(field)
         if value in (None, ""):
@@ -605,18 +634,46 @@ def _org_telecaller_ids(db: Session, org_id: str) -> Set[str]:
     }
 
 
+def _validated_automation(db: Session, org_id: str, kind: str, raw: Dict[str, Any]) -> Dict[str, Any]:
+    action: Dict[str, Any] = {"type": kind}
+    if raw.get("preset"):
+        action["preset"] = str(raw["preset"])[:60]
+    if kind == "notify":
+        action["to"] = raw.get("to") or "founders"
+        if action["to"] not in NOTIFY_TARGETS:
+            raise RuleValidationError(f"action.to must be one of: {', '.join(NOTIFY_TARGETS)}")
+    elif kind == "prepare_whatsapp":
+        action["template_id"] = raw.get("template_id")
+        if not action["template_id"]:
+            raise RuleValidationError("Choose which WhatsApp message to prepare")
+        if not db.query(WhatsappTemplate.id).filter(
+            WhatsappTemplate.id == action["template_id"], WhatsappTemplate.org_id == org_id,
+            WhatsappTemplate.archived_at.is_(None),
+        ).first():
+            raise RuleValidationError("That WhatsApp message no longer exists. Choose another one")
+    else:
+        try:
+            action["in_hours"] = int(raw.get("in_hours"))
+        except (TypeError, ValueError):
+            raise RuleValidationError("Say how many hours later to follow up")
+        if not 1 <= action["in_hours"] <= MAX_FOLLOW_UP_HOURS:
+            raise RuleValidationError(f"Follow up between 1 and {MAX_FOLLOW_UP_HOURS} hours later")
+        note = str(raw.get("note") or "").strip()
+        if note:
+            action["note"] = note[:200]
+    return action
+
+
 def _validated_action(db: Session, org_id: str, raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict) or not raw:
         raise RuleValidationError("action is required")
     kind = raw.get("type")
     if kind not in ACTION_TYPES:
         raise RuleValidationError(f"action.type must be one of: {', '.join(ACTION_TYPES)}")
+    if kind in RUNNABLE_ACTIONS:
+        return _validated_automation(db, org_id, kind, raw)
     if kind != "assign":
-        # Stored and ordered now, executed by the automations that ship later.
-        # Validating the envelope but not the payload is deliberate: inventing
-        # a schema for an action nothing runs yet would be guesswork that the
-        # real feature then has to migrate away from.
-        return dict(raw)
+        return dict(raw)  # stored, never run (see RUNNABLE_ACTIONS)
 
     mode = raw.get("mode") or "round_robin"
     if mode not in ASSIGN_MODES:
@@ -738,7 +795,7 @@ def validate_rule(
         )
     return {
         "trigger": trigger,
-        "match": _validated_match(match),
+        "match": _validated_match(match, trigger),
         "action": clean_action,
         "guards": _validated_guards(guards),
     }

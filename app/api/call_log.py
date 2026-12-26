@@ -15,16 +15,19 @@ founder correction all go through one set of rules.
 import logging
 import re
 import uuid
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import and_
+from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
-from app.api.auth import get_current_user
+from app.api.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models import AudioCall, CallLog, Lead, User
+from app.services import automation_run
+from app.services.automation import IST
+from app.services.dashboard_common import aware
 from app.services.dispositions import apply_disposition
 from app.utils.notifications import add_notification
 from app.schemas_call_log import (
@@ -92,6 +95,12 @@ def _entries(db: Session, rows: List[CallLog], org_id: str) -> List[CallLogEntry
         )
         for r in rows
     ]
+
+
+def _outcome_automations(db: Session, lead_id: Optional[str], disposition: str, actor: User) -> None:
+    if lead_id:
+        automation_run.fire(db, db.get(Lead, lead_id), "disposition_logged",
+                            event={"disposition": disposition}, actor_id=actor.id)
 
 
 @router.post("/sync", response_model=CallLogSyncResponse)
@@ -192,6 +201,7 @@ def sync_call_log(
     db.flush()
     recorded = 0
     scheduled = 0
+    fresh: List[tuple] = []
     for row, entry in pending_dispositions:
         try:
             outcome = apply_disposition(
@@ -215,6 +225,7 @@ def sync_call_log(
             continue
         if not outcome.already_recorded:
             recorded += 1
+            fresh.append((row.lead_id, entry.disposition))
         if outcome.follow_up_created:
             scheduled += 1
 
@@ -234,6 +245,8 @@ def sync_call_log(
             actor_name=current_user.name,
         )
     db.commit()
+    for lead_id, disposition in fresh:
+        _outcome_automations(db, lead_id, disposition, current_user)
     return CallLogSyncResponse(
         synced=synced, dispositions_recorded=recorded, follow_ups_scheduled=scheduled
     )
@@ -295,6 +308,59 @@ def list_call_log(
     total = query.count()
     rows = query.order_by(CallLog.called_at.desc()).offset(skip).limit(limit).all()
     return CallLogListResponse(calls=_entries(db, rows, current_user.org_id), total=total)
+
+
+@router.get("/org")
+def list_org_call_log(
+    telecaller_id: Optional[str] = None,
+    outcome: Optional[str] = Query(
+        None, pattern="^(no_answer|busy|switched_off|wrong_number|call_back|connected|none)$"),
+    start: Optional[date] = None,
+    end: Optional[date] = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=100),
+    current_user: User = Depends(require_permission("dashboard:read")),
+    db: Session = Depends(get_db),
+):
+    """Every phone call with a lead, recorded or not. Dates are India days.
+
+    Calls that match no lead are left out on purpose: the phone's log also
+    holds the telecaller's own calls, and those are none of the org's business.
+    """
+    if current_user.role == "telecaller":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Only a founder can read the whole team's calls")
+    query = (
+        db.query(CallLog, Lead.name, Lead.phone, User.name)
+        .join(Lead, Lead.id == CallLog.lead_id)
+        .outerjoin(User, User.id == CallLog.telecaller_id)
+        .filter(CallLog.org_id == current_user.org_id)
+    )
+    if telecaller_id:
+        query = query.filter(CallLog.telecaller_id == telecaller_id)
+    if start:
+        query = query.filter(CallLog.called_at >= datetime.combine(start, time.min, tzinfo=IST).astimezone(timezone.utc))
+    if end:
+        query = query.filter(
+            CallLog.called_at < datetime.combine(end + timedelta(days=1), time.min, tzinfo=IST).astimezone(timezone.utc))
+    counts = {
+        value or "none": n
+        for value, n in query.with_entities(CallLog.disposition, func.count(CallLog.id)).group_by(CallLog.disposition)
+    }
+    if outcome:
+        query = query.filter(
+            CallLog.disposition.is_(None) if outcome == "none" else CallLog.disposition == outcome)
+    total = query.count()
+    rows = query.order_by(CallLog.called_at.desc(), CallLog.id).offset(skip).limit(limit).all()
+    entries = _entries(db, [r[0] for r in rows], current_user.org_id)
+    return {
+        "total": total,
+        "counts": counts,
+        "calls": [
+            {**entry.model_dump(mode="json"), "called_at": aware(entry.called_at).isoformat(),
+             "lead_name": name or phone, "telecaller_name": caller}
+            for entry, (_, name, phone, caller) in zip(entries, rows)
+        ],
+    }
 
 
 @router.get("/lead/{lead_id}", response_model=CallLogListResponse)
@@ -364,6 +430,8 @@ def set_disposition(
         note=payload.note,
     )
     db.commit()
+    if not outcome.already_recorded:
+        _outcome_automations(db, row.lead_id, payload.disposition, current_user)
     db.refresh(row)
     follow_up = outcome.follow_up
     return CallDispositionResponse(

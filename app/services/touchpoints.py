@@ -45,10 +45,13 @@ KIND_SMS_SHARED = "sms_shared"             # same deal on the SMS transport
 KIND_FILE_SHARED = "file_shared"           # a brochure/price list/location link handed over
 KIND_FILE_OPENED = "file_opened"           # the prospect opened OUR link — the one thing we can prove
 KIND_NOTE = "note"                         # a human note on the lead, incl. "needs review" flags
+KIND_AUTOMATION = "automation"             # a founder's rule ran; `extra` says which and what it did
 
 TOUCHPOINT_KINDS = frozenset(
-    {KIND_WHATSAPP_SHARED, KIND_SMS_SHARED, KIND_FILE_SHARED, KIND_FILE_OPENED, KIND_NOTE}
+    {KIND_WHATSAPP_SHARED, KIND_SMS_SHARED, KIND_FILE_SHARED, KIND_FILE_OPENED, KIND_NOTE, KIND_AUTOMATION}
 )
+#: What people did, as opposed to what a rule did.
+HUMAN_KINDS = TOUCHPOINT_KINDS - {KIND_AUTOMATION}
 
 #: Kinds that record an OUTBOUND attempt whose receipt we do not have. Anything
 #: counting these must say "shared". `file_opened` is deliberately absent: that

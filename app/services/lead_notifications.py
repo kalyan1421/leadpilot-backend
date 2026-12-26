@@ -28,6 +28,7 @@ from app.utils.notifications import add_notification
 logger = logging.getLogger(__name__)
 
 NOTIFICATION_TYPE = "lead_captured"
+AUTOMATION_BATCH_MAX = 25
 
 
 def _founder_ids(db: Session, org_id: str) -> List[str]:
@@ -41,7 +42,22 @@ def _founder_ids(db: Session, org_id: str) -> List[str]:
     ]
 
 
+def _run_automations(db: Session, outcomes: List) -> None:
+    """A big batch is somebody's old list being connected, not people asking
+    today, so it sets nothing off."""
+    from app.services import automation_run  # local: avoids an import cycle
+
+    if len(outcomes) > AUTOMATION_BATCH_MAX:
+        logger.info("automations skipped for a batch of %d leads", len(outcomes))
+        return
+    for outcome in outcomes:
+        automation_run.fire(
+            db, outcome.lead,
+            "re_enquiry" if outcome.status is LeadCreateStatus.RE_ENQUIRY else "lead_created")
+
+
 def notify_captured_leads(db: Session, source: LeadSource, outcomes: Iterable, *, push=None) -> None:
+    outcomes = list(outcomes)
     if push is None:
         from app.utils.push_notifications import send_push_to_user as push
 
@@ -67,6 +83,7 @@ def notify_captured_leads(db: Session, source: LeadSource, outcomes: Iterable, *
         except Exception:
             logger.exception("lead notification failed lead_id=%s", getattr(lead, "id", None))
 
+    _run_automations(db, outcomes)
     if not new_leads:
         return
 

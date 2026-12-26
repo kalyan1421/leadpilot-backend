@@ -299,10 +299,10 @@ def recent_activity_text(db: Session, org_id: Optional[str], lead_row) -> Option
     brochure (24 Dec)". Shares are worded as shares, never as deliveries."""
     if not lead_row or not org_id:
         return None
-    from app.services.touchpoints import KIND_FILE_OPENED, KIND_FILE_SHARED, touchpoints_for_lead
+    from app.services.touchpoints import HUMAN_KINDS, KIND_FILE_OPENED, KIND_FILE_SHARED, touchpoints_for_lead
 
     lines = []
-    for row in touchpoints_for_lead(db, org_id=org_id, lead_id=lead_row.id, limit=6):
+    for row in touchpoints_for_lead(db, org_id=org_id, lead_id=lead_row.id, kinds=HUMAN_KINDS, limit=6):
         summary = (row.summary or "").strip()
         if not summary:
             continue

@@ -26,6 +26,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models import AudioCall, CallLog, FollowUp, Lead, LeadEnquiry, MemoryBubble, Organization, User
+from app.services import automation_run
 from app.services.dashboard_common import TERMINAL_STAGES, aware
 from app.services.dispositions import WRONG_NUMBER
 from app.utils.memory_bubble import normalize_phone
@@ -194,6 +195,10 @@ def build_queue(db: Session, user: User, *, now: Optional[datetime] = None, limi
         }))
 
     items.sort(key=lambda t: t[:3])
+    offers = automation_run.open_offers(db, user.org_id, [t[2] for t in items[:limit]], now=now)
+    for *_, lead_id, item in items[:limit]:
+        waiting = offers.get(lead_id)
+        item["suggested_message"] = waiting[0] if waiting else None
     counts = {b: 0 for b in BUCKETS}
     for rank, *_ in items:
         counts[BUCKETS[rank]] += 1
