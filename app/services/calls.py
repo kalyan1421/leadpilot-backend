@@ -439,11 +439,12 @@ def processing_status(db: Session, call: AudioCall) -> Dict[str, Any]:
     ]
     done_count = sum(1 for s in stages if s["status"] == "done")
     current = next((s["key"] for s in stages if s["status"] in ("active", "failed")), "done")
+    # Shown to people as is. The provider's own error stays in the row and log.
     err = None
     if transcribe_failed:
-        err = f"Transcription failed: {transcript.get('error')}"
+        err = "The recording could not be transcribed."
     elif analyse_failed:
-        err = la.error
+        err = "The call could not be analysed."
     return {
         "call_id": call.call_id,
         "current_stage": current,
